@@ -1251,6 +1251,25 @@ Next:
 | later | Phase 7 filesystem and networking depth |
 | v1.0 | The near-term workload matrix passing, a documented application matrix, a stable installer |
 
+## After v1.0
+
+Added 2026-12-09 at the user's request. These items aren't phases yet and
+aren't ranked; none of them starts before v1.0. They close the gap between
+Linuxemu and what WSL1 offers on Windows:
+
+- **Host integration:** phone storage visible to Linux programs (for example
+  `/accounts/1000/shared` under `/mnt`), running QNX programs from the Linux
+  shell and the reverse, and a shared clipboard.
+- **Display:** a native X display in a BAR app, so GUI programs and desktops
+  such as XFCE run without XSDL (for example the guest's `Xvfb` drawn into a
+  QNX Screen window, with input sent back through XTEST).
+- **Audio:** PulseAudio or ALSA output played through QNX audio.
+- **Services:** background services started with the Alpine environment
+  (OpenRC or a small equivalent), since there is no init today.
+- **Speed:** profiling the known slow paths (fork, `/proc`, file metadata
+  through the owner store).
+- **The native terminal app** (next section).
+
 ## Optional: a native Linuxemu terminal app
 
 Added 2026-11-17 at the user's request. It isn't scheduled yet: start it only
@@ -1336,6 +1355,9 @@ Phase 6 part 4 (sessions, waitid, itimers)
 Phase 7 filesystem and networking depth
         |
 Long-tail ABI and application work  ->  v1.0 application matrix
+        |
+After v1.0: host integration, display, audio, services, speed,
+            native terminal app (unranked)
 ```
 
 

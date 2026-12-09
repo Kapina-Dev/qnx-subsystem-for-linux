@@ -174,7 +174,7 @@ case \$- in
 *i*)
     printf '\nLinuxemu $version / Alpine $alpine_version armhf\n'
     printf 'Type "exit" to return to QNX. Install with "apk add PACKAGE".\n\n'
-    PS1='alpinx:\w\$ '
+    PS1='alpinx:\w\\\$ '
     ;;
 esac
 EOF

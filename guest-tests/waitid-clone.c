@@ -24,6 +24,9 @@
  *      (Linux would not signal: documented difference)
  *   22 clone(CLONE_FILES|SIGCHLD), clone(CLONE_NEWNS|SIGCHLD) and exit
  *      signal SIGUSR1: EINVAL
+ *   24 waitid with a NULL siginfo succeeds
+ *   25 clone(fn, stack, SIGCHLD, arg) runs fn on the new stack and the
+ *      parent reaps its exit status
  *   23 __WALL and __WCLONE are accepted by waitid and wait4
  */
 #define _GNU_SOURCE
@@ -59,7 +62,7 @@ static void fail(int check, const char *what)
 static long wid(int type, int id, unsigned *info, unsigned options,
     unsigned *usage)
 {
-    memset(info, 0xa5, 128);
+    if (info != 0) memset(info, 0xa5, 128);
     return syscall(SYS_waitid, type, id, info, options, usage);
 }
 
@@ -79,6 +82,8 @@ static pid_t spawn_pause(void)
     if (pid == 0) { for (;;) pause(); }
     return pid;
 }
+
+static int clone_fn(void *argument) { return (int)(long)argument; }
 
 static volatile int chld_seen;
 static void on_chld(int number) { (void)number; chld_seen = 1; }
@@ -193,7 +198,6 @@ int main(void)
     /* 21 */
     memset(&action, 0, sizeof(action));
     action.sa_handler = on_chld;
-    action.sa_flags = SA_RESTART;
     if (sigaction(SIGCHLD, &action, 0) != 0) fail(10, "sigaction");
     child = syscall(SYS_clone, 0, 0, 0, 0, 0);
     if (child < 0) fail(21, "clone(0)");
@@ -221,5 +225,16 @@ int main(void)
     other = spawn_exit(4);
     if (wait4(other, &status, W_ALL | W_CLONE, 0) != other ||
             WEXITSTATUS(status) != 4) fail(23, "wait4 __WALL|__WCLONE");
+    /* 24 */
+    child = spawn_exit(1);
+    if (wid(P_PID, child, 0, W_EXITED, 0) != 0) fail(24, "NULL siginfo");
+    /* 25 */
+    {
+        static char stack[16384] __attribute__((aligned(16)));
+        child = clone(clone_fn, stack + sizeof(stack), SIGCHLD, (void *)9);
+        if (child < 0) fail(25, "clone");
+        if (waitpid(child, &status, 0) != child || !WIFEXITED(status) ||
+                WEXITSTATUS(status) != 9) fail(25, "fn exit status");
+    }
     return 0;
 }

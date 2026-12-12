@@ -623,7 +623,8 @@ static int32_t linux_clone_process(ucontext_t *context)
     if ((flags & ~0xffu & ~allowed) != 0 ||
             ((flags & 0xffu) != 0 && (flags & 0xffu) != LINUX_SIGCHLD))
         return -EINVAL;
-    result = linux_fork_process(context, 0, 0);
+    result = linux_fork_process(context,
+        context->uc_mcontext.cpu.gpr[1], 0);
     if (result > 0) {
         if ((flags & LINUX_CLONE_PARENT_SETTID) != 0)
             store_guest_u32(parent_tid, (uint32_t)result);
@@ -1966,6 +1967,7 @@ static int32_t linux_wait4(int pid, int *guest_status, uint32_t linux_options,
     int host_status;
     pid_t result, target = (pid_t)pid;
     int32_t id = 0;
+    int interrupted = 0;
 
     /* __WALL, __WCLONE and __WNOTHREAD only widen or narrow which of the
        caller's children count (clone children, other threads'): every
@@ -1990,6 +1992,12 @@ static int32_t linux_wait4(int pid, int *guest_status, uint32_t linux_options,
             return -ECHILD;
         id = pid;
         result = waitpid(target, &host_status, host_options);
+        if (result < 0 && errno == EINTR && !(host_options & WNOHANG)) {
+            /* Linux scans again after a wake-up and returns a child that
+               is ready; only with none is the wait interrupted. */
+            result = waitpid(target, &host_status, host_options | WNOHANG);
+            if (result == 0) return -EINTR;
+        }
         if (result < 0) return -(int32_t)linux_errno_number(errno);
     } else {
         /* -1, 0 (own group) or -pgrp: find the child first and take its
@@ -2011,9 +2019,16 @@ static int32_t linux_wait4(int pid, int *guest_status, uint32_t linux_options,
             siginfo_t information;
             memset(&information, 0, sizeof(information));
             if (waitid(type, group, &information,
-                    host_options | WEXITED | WNOWAIT) != 0)
+                    host_options | WEXITED | WNOWAIT) != 0) {
+                if (errno == EINTR && !(host_options & WNOHANG)) {
+                    host_options |= WNOHANG;    /* one scan, as Linux */
+                    interrupted = 1;
+                    continue;
+                }
                 return -(int32_t)linux_errno_number(errno);
-            if (information.si_pid <= 0) return 0;      /* WNOHANG */
+            }
+            if (information.si_pid <= 0)                /* WNOHANG */
+                return interrupted ? -EINTR : 0;
             id = guest_pid_peek(information.si_pid, 0);
             if (id < 0) id = guest_pid_id(information.si_pid, 0);
             if (id < 0) return id;                      /* table full */
@@ -2059,6 +2074,7 @@ static int32_t linux_waitid(uint32_t idtype, int32_t id, void *guest_info,
     id_t group = 0;
     int host_events = 0, host_options;
     unsigned not_ready = 0;
+    int interrupted = 0;
     int32_t guest_id = 0;
     int32_t code, status;
     uint32_t uid;
@@ -2112,10 +2128,17 @@ static int32_t linux_waitid(uint32_t idtype, int32_t id, void *guest_info,
     for (;;) {
         int reaped;
         memset(&information, 0, sizeof(information));
-        if (waitid(type, group, &information, host_options | WNOWAIT) != 0)
+        if (waitid(type, group, &information, host_options | WNOWAIT) != 0) {
+            if (errno == EINTR && !(host_options & WNOHANG)) {
+                host_options |= WNOHANG;        /* one scan, as Linux */
+                interrupted = 1;
+                continue;
+            }
             return -(int32_t)linux_errno_number(errno);
+        }
         if (information.si_pid <= 0) {              /* WNOHANG */
-            memset(words, 0, 128);
+            if (interrupted) return -EINTR;
+            if (words != 0) memset(words, 0, 128);
             return 0;
         }
         child = information.si_pid;
@@ -2165,12 +2188,14 @@ static int32_t linux_waitid(uint32_t idtype, int32_t id, void *guest_info,
     }
     status = information.si_status;
     if (code != 1) status = host_signal_to_linux(status);
-    memset(words, 0, 128);
-    words[0] = 17;                                  /* SIGCHLD */
-    words[2] = (uint32_t)code;
-    words[3] = (uint32_t)guest_id;
-    words[4] = uid;
-    words[5] = (uint32_t)status;
+    if (words != 0) {
+        memset(words, 0, 128);
+        words[0] = 17;                              /* SIGCHLD */
+        words[2] = (uint32_t)code;
+        words[3] = (uint32_t)guest_id;
+        words[4] = uid;
+        words[5] = (uint32_t)status;
+    }
     if ((options & LINUX_WNOWAIT) == 0 && (code == 1 || code == 2 ||
             code == 3))
         reap_cleanup(child, guest_id, 0);

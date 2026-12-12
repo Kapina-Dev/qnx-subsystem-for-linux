@@ -53,6 +53,8 @@
 #define LINUX_SOL_TCP 6
 #define LINUX_SCM_RIGHTS 1
 #define LINUX_SO_PEERCRED 17
+#define LINUX_SO_PROTOCOL 38
+#define LINUX_SO_DOMAIN 39
 #define LINUX_MSG_CMSG_CLOEXEC 0x40000000u
 #define LINUX_ENOPROTOOPT 92
 #define LINUX_EOPNOTSUPP 95
@@ -982,6 +984,48 @@ static int32_t tcp_keepalive_tuning(uint32_t number, uint32_t *arguments)
     }
 }
 
+/* SO_DOMAIN and SO_PROTOCOL (Linux 38 and 39): QNX has neither.  The
+   domain is the host address family (mapped to Linux's numbers); the
+   protocol follows from domain and SO_TYPE: TCP, UDP, or 0 (Unix, raw). */
+static int32_t socket_domain_protocol(uint32_t *arguments)
+{
+    struct sockaddr_storage address;
+    socklen_t address_length = sizeof(address);
+    socklen_t capacity;
+    int type = 0;
+    socklen_t type_length = sizeof(type);
+    int value;
+    if (arguments[3] == 0 || arguments[4] == 0) return -EFAULT;
+    memcpy(&capacity, (void *)arguments[4], sizeof(capacity));
+    if (capacity < sizeof(int)) return -EINVAL;
+    memset(&address, 0, sizeof(address));
+    if (getsockname((int)arguments[0], (struct sockaddr *)&address,
+            &address_length) != 0) {
+        /* an unbound socket may still report its family on QNX */
+        if (errno != ENOTCONN && errno != EINVAL)
+            return -(int32_t)linux_errno_number(errno);
+    }
+    if (getsockopt((int)arguments[0], SOL_SOCKET, SO_TYPE, &type,
+            &type_length) != 0)
+        return -(int32_t)linux_errno_number(errno);
+    switch (address.ss_family) {
+    case AF_UNIX: value = 1; break;
+    case AF_INET: value = 2; break;
+    case AF_INET6: value = 10; break;
+    default: return -LINUX_ENOPROTOOPT;
+    }
+    if (arguments[2] == LINUX_SO_PROTOCOL) {
+        if (value == 1) value = 0;
+        else if (type == SOCK_STREAM) value = 6;
+        else if (type == SOCK_DGRAM) value = 17;
+        else value = 0;
+    }
+    capacity = sizeof(value);
+    memcpy((void *)arguments[3], &value, sizeof(value));
+    memcpy((void *)arguments[4], &capacity, sizeof(capacity));
+    return 0;
+}
+
 static int32_t socket_option_call(uint32_t number, uint32_t *arguments)
 {
     int level, option;
@@ -1042,6 +1086,11 @@ static int32_t socket_option_call(uint32_t number, uint32_t *arguments)
         memcpy((void *)arguments[4], &required, sizeof(required));
         return 0;
     }
+    if (number == LINUX_NR_GETSOCKOPT &&
+        (int)arguments[1] == LINUX_SOL_SOCKET &&
+        ((int)arguments[2] == LINUX_SO_PROTOCOL ||
+         (int)arguments[2] == LINUX_SO_DOMAIN))
+        return socket_domain_protocol(arguments);
     if ((int)arguments[1] == LINUX_SOL_TCP &&
         ((int)arguments[2] == LINUX_TCP_KEEPINTVL ||
          (int)arguments[2] == LINUX_TCP_KEEPCNT))

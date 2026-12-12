@@ -34,6 +34,7 @@ static char pdeathsig_variable[64];
 /* Close-on-exec fds the new image closes (guest_fd_exec_defer_cloexec). */
 static char exec_close_variable[32 + GUEST_EXEC_CLOSE_MAX * 5];
 static char diagnostics_variable[PATH_MAX + 32];
+static char verbose_variable[64];
 static char executable_variable[PATH_MAX + 32];
 /* The guest pid and the pid and futex tables' names, carried into the
    new image. */
@@ -445,6 +446,14 @@ int guest_process_exec(const char *host_executable, const char *guest_executable
             snprintf(diagnostics_variable, sizeof(diagnostics_variable),
                 "LINUXEMU_DIAGNOSTICS=%s", diagnostics);
             host_environment[environment_count++] = diagnostics_variable;
+        }
+    }
+    {
+        const char *verbose = getenv("LINUXEMU_VERBOSE");
+        if (verbose != 0 && verbose[0] != '\0') {
+            snprintf(verbose_variable, sizeof(verbose_variable),
+                "LINUXEMU_VERBOSE=%s", verbose);
+            host_environment[environment_count++] = verbose_variable;
         }
     }
     {

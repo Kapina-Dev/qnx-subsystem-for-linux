@@ -897,7 +897,8 @@ int32_t linux_netlink_getsockopt(struct guest_fd_object *object, int level,
     int v;
     uint32_t capacity;
     if (!((level == LINUX_SOL_SOCKET &&
-            (option == LINUX_SO_SNDBUF || option == LINUX_SO_RCVBUF)) ||
+            (option == LINUX_SO_SNDBUF || option == LINUX_SO_RCVBUF ||
+             option == 38 || option == 39)) ||
             (level == LINUX_SOL_NETLINK &&
             (option == LINUX_NETLINK_EXT_ACK ||
              option == LINUX_NETLINK_GET_STRICT_CHK))))
@@ -907,7 +908,11 @@ int32_t linux_netlink_getsockopt(struct guest_fd_object *object, int level,
     if (capacity < sizeof(v)) return -LINUX_EINVAL;
     if (value == 0) return -LINUX_EFAULT;
     pthread_mutex_lock(&data->lock);
-    if (level == LINUX_SOL_SOCKET && option == LINUX_SO_SNDBUF)
+    if (level == LINUX_SOL_SOCKET && option == 39)
+        v = 16; /* SO_DOMAIN: AF_NETLINK */
+    else if (level == LINUX_SOL_SOCKET && option == 38)
+        v = 0; /* SO_PROTOCOL: NETLINK_ROUTE, the only one emulated */
+    else if (level == LINUX_SOL_SOCKET && option == LINUX_SO_SNDBUF)
         v = data->send_buffer;
     else if (level == LINUX_SOL_SOCKET)
         v = data->receive_buffer;

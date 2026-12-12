@@ -139,6 +139,19 @@ if ! grep -q 'detail=pipe2-packet' "$flags_report" 2>/dev/null; then
     failures=$((failures + 1))
 fi
 
+# LINUXEMU_VERBOSE survives a guest execve: the loader line is printed once
+# per image (the shell, then true).
+echo "=== process guest: verbose across exec ==="
+LINUXEMU_VERBOSE=1 LINUXEMU_ROOT="$alpine_root" "$linuxemu" "$busybox" \
+    sh -c 'exec /bin/true' >"$output_dir/verbose.out" 2>&1
+status=$?
+verbose_lines=$(grep -c '^linuxemu: entry=' "$output_dir/verbose.out")
+echo "verbose exec exit=$status loader_lines=$verbose_lines expected=0/2"
+if [ "$status" -ne 0 ] || [ "$verbose_lines" -ne 2 ]; then
+    cat "$output_dir/verbose.out" >&2
+    failures=$((failures + 1))
+fi
+
 # The device-wide pid table (Phase 6 part 1), natively.
 echo "=== native: guest-pid-test ==="
 "$project_dir/build/guest-pid-test" --prefix "$pid_table_prefix" \

@@ -18,6 +18,7 @@
 #define LINUX_TCSETSW 0x5403u
 #define LINUX_TCSETSF 0x5404u
 #define LINUX_TIOCSCTTY 0x540eu
+#define LINUX_TIOCNOTTY 0x5422u
 #define LINUX_TIOCGPGRP 0x540fu
 #define LINUX_TIOCSPGRP 0x5410u
 #define LINUX_TIOCGWINSZ 0x5413u
@@ -191,6 +192,14 @@ int32_t linux_ioctl(int fd, uint32_t request, void *guest_argument)
         if (errno != EPERM) return -(int32_t)linux_errno_number(errno);
         if (getsid(0) == getpid() && tcgetsid(fd) == getpid()) return 0;
         return -(int32_t)linux_errno_number(EPERM);
+    case LINUX_TIOCNOTTY:
+        /* QNX's own TIOCNOTTY gives the terminal up (probed: the leader's
+           later open("/dev/tty") fails ENXIO).  Linux answers 0 to a
+           non-leader that merely drops it, whatever QNX says. */
+        if (ioctl(fd, TIOCNOTTY, 0) == 0) return 0;
+        if (getsid(0) != getpid() && errno != EBADF)
+            return 0;
+        return -(int32_t)linux_errno_number(errno);
     case LINUX_TIOCGWINSZ:
         if (guest_argument == 0) return -EFAULT;
         if (ioctl(fd, TIOCGWINSZ, &window) != 0)

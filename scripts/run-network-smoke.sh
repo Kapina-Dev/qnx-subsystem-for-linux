@@ -122,6 +122,13 @@ status=$?
 echo "socket-mmsg-interrupt exit=$status expected=0"
 if [ "$status" -ne 0 ]; then failures=$((failures + 1)); fi
 
+echo "=== network guest: socket-domain ==="
+LINUXEMU_ROOT="$alpine_root" "$linuxemu" \
+    "$project_dir/guest-tests/fixtures/socket-domain-armhf"
+status=$?
+echo "socket-domain exit=$status expected=0"
+if [ "$status" -ne 0 ]; then failures=$((failures + 1)); fi
+
 echo "=== network guest: unix-rights-backlog ==="
 LINUXEMU_ROOT="$alpine_root" "$linuxemu" \
     "$project_dir/build/guest-tests/unix-rights-backlog"

@@ -505,7 +505,21 @@ static int32_t select_by_poll(int count, uint32_t *read_set,
     return result;
 }
 
-static int32_t do_select(uint32_t *arguments, int pselect_call, int time64)
+/* The deadline a restart without a handler keeps (guest_restart.c). */
+static void restart_after_ms(uint32_t number, int milliseconds)
+{
+    struct timespec relative;
+    if (milliseconds < 0) {
+        guest_restart_deadline_set(number, 0);
+        return;
+    }
+    relative.tv_sec = milliseconds / 1000;
+    relative.tv_nsec = (long)(milliseconds % 1000) * 1000000L;
+    guest_restart_deadline_after(number, &relative);
+}
+
+static int32_t do_select(uint32_t number, uint32_t *arguments,
+    int pselect_call, int time64)
 {
     int count = (int)arguments[0];
     uint32_t *guest_read = (uint32_t *)arguments[1];
@@ -576,6 +590,12 @@ static int32_t do_select(uint32_t *arguments, int pselect_call, int time64)
         timeout.tv_usec = (long)(pselect_call ? fraction / 1000 : fraction);
         timeout_pointer = &timeout;
     }
+    if (timeout_pointer != 0) {
+        struct timespec relative;
+        relative.tv_sec = timeout.tv_sec;
+        relative.tv_nsec = timeout.tv_usec * 1000L;
+        guest_restart_deadline_after(number, &relative);
+    } else guest_restart_deadline_set(number, 0);
     if (sets_need_poll(count, guest_read, guest_write, guest_except)) {
         struct linux_poll_mask mask;
         int timeout_ms = -1, interrupted = 0;
@@ -690,6 +710,7 @@ int32_t linux_poll_syscall(uint32_t number, uint32_t arguments[6])
         int signal_interrupted = 0;
         int32_t result = linux_poll_mask_begin(0, 0, &mask);
         if (result != 0) return result;
+        restart_after_ms(number, (int)arguments[2]);
         result = do_poll((struct linux_pollfd *)arguments[0], arguments[1],
             (int)arguments[2], mask.signal_wait_fd, &signal_interrupted);
         linux_poll_mask_end(&mask, signal_interrupted);
@@ -702,6 +723,7 @@ int32_t linux_poll_syscall(uint32_t number, uint32_t arguments[6])
         struct linux_poll_mask mask;
         int signal_interrupted = 0;
         if (result != 0) return result;
+        restart_after_ms(number, timeout);
         result = linux_poll_mask_begin((void *)arguments[3], arguments[4],
             &mask);
         if (result != 0) return result;
@@ -716,9 +738,9 @@ int32_t linux_poll_syscall(uint32_t number, uint32_t arguments[6])
         if (arguments[0] == 0) return -EFAULT;
         memcpy(old_arguments, (void *)arguments[0], sizeof(old_arguments));
         memcpy(expanded, old_arguments, sizeof(old_arguments));
-        return do_select(expanded, 0, 0);
+        return do_select(number, expanded, 0, 0);
     }
-    return do_select(arguments,
+    return do_select(number, arguments,
         number == LINUX_NR_PSELECT6 || number == LINUX_NR_PSELECT6_TIME64,
         number == LINUX_NR_PSELECT6_TIME64);
 }

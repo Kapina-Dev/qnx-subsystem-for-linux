@@ -129,6 +129,20 @@ int linux_inotify_is_native(int fd)
         (uint64_t)status.st_ino == fsnotify_inode;
 }
 
+/* The guest's fd is an inotify fd (its object, or /dev/fsnotify's
+   identity); no object is attached. */
+int linux_inotify_fd(int fd)
+{
+    struct guest_fd_object *object;
+    int is_inotify;
+    if (fd < 0 || guest_fd_is_hidden(fd)) return 0;
+    object = guest_fd_acquire(fd);
+    is_inotify = object != 0 &&
+        guest_fd_object_type(object) == GUEST_FD_INOTIFY;
+    guest_fd_put(object);
+    return is_inotify || (object == 0 && linux_inotify_is_native(fd));
+}
+
 int32_t linux_inotify_init(uint32_t linux_flags)
 {
     int fd, saved_errno;

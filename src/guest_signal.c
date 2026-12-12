@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #define LINUX_SIGNAL_COUNT 64
@@ -374,7 +375,7 @@ static int restartable_syscall(uint32_t number)
     switch (number) {
     case 3: case 4: case 54: case 114: case 145: case 146: case 240:
     case 239: case 283: case 285: case 291: case 292: case 297: case 361:
-    case 362: case 365: case 366: case 374: case 392: case 393:
+    case 362: case 365: case 366: case 374: case 392: case 393: case 280:
         return 1;
     default:
         return 0;
@@ -525,6 +526,48 @@ void guest_signal_drop_ignored(const uint32_t unblocked[2])
     while (guest_process_take_pending(drop, &information) != 0) {}
 }
 
+/* Timed calls Linux restarts with the time left (restart_syscall). */
+static int timed_restart(uint32_t number)
+{
+    switch (number) {
+    case 82: case 142: case 162: case 168: case 240: case 265: case 335:
+    case 336: case 407: case 413: case 414:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/*
+ * A call that returned EINTR with no guest handler to run (the signal was
+ * ignored, its default ignored it or stopped the process, or another
+ * thread took it) is restarted, as Linux restarts it (signal(7)): the
+ * SA_RESTART list, pause and rt_sigsuspend (they wait on), and the timed
+ * calls with the time they have left.  Never epoll_wait, epoll_pwait(2),
+ * semop, semtimedop, rt_sigtimedwait or an inotify read: Linux returns
+ * EINTR from them after a stop even without a handler.  1 when the
+ * context was rewound.
+ */
+static int restart_without_handler(ucontext_t *context,
+    uint32_t syscall_number, uint32_t original_r0, uint32_t instruction_width)
+{
+    uint32_t *registers = context->uc_mcontext.cpu.gpr;
+    if (timed_restart(syscall_number)) {
+        registers[0] = original_r0;
+        if (!guest_restart_rewrite(context, syscall_number)) {
+            registers[0] = (uint32_t)-EINTR;
+            return 0;
+        }
+    } else if (syscall_number == 29u || syscall_number == 179u ||
+            (restartable_syscall(syscall_number) &&
+            !((syscall_number == 3u || syscall_number == 145u) &&
+                linux_inotify_fd((int)original_r0))))
+        registers[0] = original_r0;
+    else return 0;
+    registers[15] -= instruction_width;
+    return 1;
+}
+
 int guest_signal_deliver_pending(ucontext_t *context, uint32_t syscall_number,
     uint32_t original_r0, uint32_t instruction_width)
 {
@@ -535,13 +578,14 @@ int guest_signal_deliver_pending(ucontext_t *context, uint32_t syscall_number,
         /* A masked wait that ended with nothing to deliver goes back to
            the guest's own mask. */
         guest_thread_signal_suspend_cancel();
+        if (context->uc_mcontext.cpu.gpr[0] != (uint32_t)-EINTR) return 0;
         /* A vfork parent's wait was interrupted by nothing to run: go on. */
-        if (context->uc_mcontext.cpu.gpr[0] == (uint32_t)-EINTR &&
-                linux_vfork_rewind(context, syscall_number, original_r0,
-                    instruction_width, 1)) {
+        if (linux_vfork_rewind(context, syscall_number, original_r0,
+                instruction_width, 1)) {
             context->uc_mcontext.cpu.gpr[0] = original_r0;
             context->uc_mcontext.cpu.gpr[15] -= instruction_width;
-        }
+        } else (void)restart_without_handler(context, syscall_number,
+            original_r0, instruction_width);
         return 0;
     }
     if (context->uc_mcontext.cpu.gpr[0] == (uint32_t)-EINTR &&
@@ -1504,6 +1548,32 @@ static int32_t suspend_without_channel(const sigset_t *host_set,
     return 0;
 }
 
+/* Queued SIGTSTP, SIGTTIN and SIGTTOU at SIG_DFL that the thread's
+   (maybe temporary) mask lets in: taken, and the process stops here
+   (apply_default_action); back after SIGCONT.  A masked wait runs this
+   when woken, so a stop doesn't end it with EINTR (Linux: the wait goes
+   on).  A stop signal the kernel took itself stops the process without
+   waking the wait at all. */
+static void apply_queued_stops(void)
+{
+    uint32_t mask[2], stops[2] = { 0, 0 };
+    siginfo_t information;
+    int linux_signal;
+    guest_thread_signal_mask_get(mask);
+    for (linux_signal = 20; linux_signal <= 22; ++linux_signal)
+        if (guest_actions[linux_signal].handler == 0 &&
+                (mask[0] & (1u << (linux_signal - 1))) == 0)
+            stops[0] |= 1u << (linux_signal - 1);
+    if (stops[0] == 0) return;
+    for (;;) {
+        linux_signal = guest_thread_take_pending_mask(stops, &information);
+        if (linux_signal == 0)
+            linux_signal = guest_process_take_pending(stops, &information);
+        if (linux_signal == 0) return;
+        apply_default_action(linux_signal, 0);
+    }
+}
+
 int32_t guest_signal_suspend(const void *guest_set, size_t signal_set_size)
 {
     sigset_t host_set, host_old;
@@ -1537,7 +1607,11 @@ int32_t guest_signal_suspend(const void *guest_set, size_t signal_set_size)
             guest_thread_signal_wait_end();
             return -(int32_t)linux_errno_number(saved_errno);
         }
-        if (guest_thread_signal_ready()) break;
+        if (guest_thread_signal_ready()) {
+            /* A stop doesn't end the wait: it goes on after SIGCONT. */
+            apply_queued_stops();
+            if (guest_thread_signal_ready()) break;
+        }
         /* Nothing to deliver: drain and wait again. */
         (void)guest_thread_signal_wait_begin();
     }
@@ -1545,4 +1619,194 @@ int32_t guest_signal_suspend(const void *guest_set, size_t signal_set_size)
     pthread_sigmask(SIG_SETMASK, &host_old, 0);
     guest_thread_signal_wait_end();
     return -EINTR;
+}
+
+int32_t guest_signal_pause(void)
+{
+    uint32_t words[2];
+    guest_thread_signal_mask_get(words);
+    return guest_signal_suspend(words, sizeof(words));
+}
+
+static void add_host_pending(uint32_t words[2])
+{
+    sigset_t host;
+    int host_signal;
+    if (sigpending(&host) != 0) return;
+    for (host_signal = 1; host_signal <= SIGRTMAX; ++host_signal) {
+        int linux_signal;
+        if (sigismember(&host, host_signal) != 1) continue;
+        linux_signal = guest_signal_from_host(host_signal);
+        if (linux_signal > 0 && linux_signal <= LINUX_SIGNAL_COUNT)
+            words[(linux_signal - 1) / 32] |=
+                1u << ((linux_signal - 1) % 32);
+    }
+}
+
+/* Linux copies size bytes (up to the 8 of its sigset_t). */
+int32_t guest_signal_pending_set(void *guest_set, size_t size)
+{
+    uint32_t words[2], thread[2], process[2], mask[2];
+    if (size > sizeof(words)) return -EINVAL;
+    if (guest_set == 0 && size != 0) return -EFAULT;
+    guest_thread_pending_mask(thread);
+    guest_process_pending_mask(process, 1);
+    words[0] = thread[0] | process[0];
+    words[1] = thread[1] | process[1];
+    add_host_pending(words);
+    guest_thread_signal_mask_get(mask);
+    words[0] &= mask[0];
+    words[1] &= mask[1];
+    memcpy(guest_set, words, size);
+    return 0;
+}
+
+/* A signal in set already queued for this thread or the process. */
+static int take_queued(const uint32_t set[2], siginfo_t *information,
+    int *has_information)
+{
+    int linux_signal = guest_thread_take_pending_mask(set, information);
+    if (linux_signal == 0)
+        linux_signal = guest_process_take_pending(set, information);
+    /* A queue entry made without a siginfo holds zeros. */
+    *has_information = linux_signal != 0 && information->si_signo != 0;
+    return linux_signal;
+}
+
+static void timespec_left(const struct timespec *deadline,
+    struct timespec *left)
+{
+    struct timespec now;
+    left->tv_sec = 0;
+    left->tv_nsec = 0;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    /* QNX's time_t is unsigned: compare before subtracting. */
+    if (now.tv_sec > deadline->tv_sec || (now.tv_sec == deadline->tv_sec &&
+            now.tv_nsec >= deadline->tv_nsec))
+        return;
+    left->tv_sec = deadline->tv_sec - now.tv_sec;
+    left->tv_nsec = deadline->tv_nsec - now.tv_nsec;
+    if (left->tv_nsec < 0) {
+        left->tv_sec--;
+        left->tv_nsec += 1000000000L;
+    }
+}
+
+/*
+ * rt_sigtimedwait.  The signals in the set stay blocked on the host (one
+ * at SIG_DFL would otherwise end the process instead of being taken), so
+ * the thread sleeps in the host's sigtimedwait rather than on the
+ * signal-wait channel, on a set that holds everything that can end the
+ * wait:
+ *   - the set itself: a signal sent from now on, or one already pending
+ *     in the kernel, is taken with its siginfo;
+ *   - the signals with a guest handler that the thread lets in: taken as
+ *     they arrive and queued for this thread, so the wait ends with EINTR
+ *     and the trap's return delivers it (blocked here, none can slip in
+ *     between the queue check and the sleep);
+ *   - the poke: the collector routes a signal of the set to this thread
+ *     (the guest mask lets the set in for the wait, as Linux's
+ *     sigtimedwait does), and the queues are checked again.
+ * A signal whose default ends or stops the process still does so.  A host
+ * EINTR with nothing queued ends the wait with EINTR, as Linux ends it
+ * after a stop and continue (signal(7)), and the restart path never
+ * restarts this call; QNX itself doesn't interrupt the wait at a stop
+ * (measured: poll, nanosleep and sigtimedwait go on to their timeout).
+ */
+int32_t guest_signal_timed_wait(const void *guest_set, void *guest_info,
+    const struct timespec *timeout, size_t size)
+{
+    uint32_t set[2], old_words[2], handled[2], waiting[2];
+    sigset_t wait_set, handled_set, host_old;
+    struct timespec deadline;
+    siginfo_t information;
+    int has_information = 0, error;
+    int32_t result = 0;
+    if (guest_set == 0 || size != sizeof(set)) return -EINVAL;
+    memcpy(set, guest_set, sizeof(set));
+    set[0] &= ~((1u << (9 - 1)) | (1u << (19 - 1)));
+    if (timeout != 0) {
+        clock_gettime(CLOCK_MONOTONIC, &deadline);
+        deadline.tv_sec += timeout->tv_sec;
+        deadline.tv_nsec += timeout->tv_nsec;
+        if (deadline.tv_nsec >= 1000000000L) {
+            deadline.tv_sec++;
+            deadline.tv_nsec -= 1000000000L;
+        }
+    }
+    guest_thread_signal_mask_get(old_words);
+    guest_signal_handled_mask(handled);
+    handled[0] &= ~old_words[0] & ~set[0];
+    handled[1] &= ~old_words[1] & ~set[1];
+    linux_set_to_host(set, &wait_set);
+    linux_set_to_host(handled, &handled_set);
+    merge_host_sets(&wait_set, &handled_set);
+    sigaddset(&wait_set, GUEST_SIGNAL_POKE);
+    error = pthread_sigmask(SIG_BLOCK, &wait_set, &host_old);
+    if (error != 0) return -(int32_t)linux_errno_number(error);
+    waiting[0] = old_words[0] & ~set[0];
+    waiting[1] = old_words[1] & ~set[1];
+    guest_thread_signal_mask_set(waiting);
+    for (;;) {
+        struct timespec left;
+        uint32_t thread[2], process[2], acting[2];
+        int host_signal, linux_signal;
+        result = take_queued(set, &information, &has_information);
+        if (result != 0) break;
+        /* A handled signal outside the set, queued and let in: EINTR,
+           and the trap's return delivers it. */
+        guest_thread_pending_mask(thread);
+        guest_process_pending_mask(process, 1);
+        guest_signal_acting_mask(acting);
+        if (((thread[0] | (process[0] & acting[0])) & ~old_words[0] &
+                    ~set[0]) != 0 ||
+                ((thread[1] | (process[1] & acting[1])) & ~old_words[1] &
+                    ~set[1]) != 0) {
+            result = -EINTR;
+            break;
+        }
+        if (timeout != 0) timespec_left(&deadline, &left);
+        host_signal = sigtimedwait(&wait_set, &information,
+            timeout != 0 ? &left : 0);
+        if (host_signal < 0) {
+            if (errno == EAGAIN) {
+                if (timeout != 0 && left.tv_sec == 0 && left.tv_nsec == 0) {
+                    result = -EAGAIN;
+                    break;
+                }
+                continue;
+            }
+            if (errno == EINTR) {
+                /* A handler queued its signal: the check above ends the
+                   wait.  Otherwise EINTR. */
+                guest_thread_pending_mask(thread);
+                if (((thread[0] & ~old_words[0]) | (thread[1] &
+                        ~old_words[1])) != 0)
+                    continue;
+                result = -EINTR;
+                break;
+            }
+            result = -(int32_t)linux_errno_number(errno);
+            break;
+        }
+        if (host_signal == GUEST_SIGNAL_POKE) continue;
+        linux_signal = guest_signal_from_host(host_signal);
+        if (linux_signal <= 0) continue;
+        if ((set[(linux_signal - 1) / 32] &
+                (1u << ((linux_signal - 1) % 32))) != 0) {
+            result = linux_signal;
+            has_information = 1;
+            break;
+        }
+        {
+            siginfo_t pinned;
+            guest_thread_signal_pending(linux_signal,
+                pin_sender(linux_signal, &information, &pinned));
+        }
+    }
+    guest_thread_signal_mask_set(old_words);
+    pthread_sigmask(SIG_SETMASK, &host_old, 0);
+    if (result > 0 && guest_info != 0)
+        fill_siginfo(guest_info, result, has_information ? &information : 0);
+    return result;
 }

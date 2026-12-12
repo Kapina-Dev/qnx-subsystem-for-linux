@@ -135,6 +135,14 @@ static int32_t sleep_clock(uint32_t *arguments, int time64, int clock_call)
     result = time64 ? load_time64(request, &wanted) :
         load_time32(request, &wanted);
     if (result != 0) return result;
+    /* The deadline a restart without a handler keeps (guest_restart.c);
+       an absolute sleep restarts as it is. */
+    if (clock_call && (flags & LINUX_TIMER_ABSTIME) != 0)
+        guest_restart_deadline_set(time64 ? LINUX_NR_CLOCK_NANOSLEEP_TIME64 :
+            LINUX_NR_CLOCK_NANOSLEEP, 0);
+    else guest_restart_deadline_after(!clock_call ? LINUX_NR_NANOSLEEP :
+        time64 ? LINUX_NR_CLOCK_NANOSLEEP_TIME64 : LINUX_NR_CLOCK_NANOSLEEP,
+        &wanted);
     if (clock_call)
         result = clock_nanosleep(host_clock,
             (flags & LINUX_TIMER_ABSTIME) != 0 ? TIMER_ABSTIME : 0,

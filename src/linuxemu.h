@@ -289,6 +289,32 @@ int32_t guest_signal_legacy_action(int linux_signal, const void *guest_action,
 int32_t guest_signal_mask(int how, const void *guest_set, void *guest_old_set,
     size_t signal_set_size);
 int32_t guest_signal_suspend(const void *guest_set, size_t signal_set_size);
+/* pause (29): rt_sigsuspend with the thread's own mask. */
+int32_t guest_signal_pause(void);
+/* rt_sigpending (176): the thread's, the process's and the host's pending
+   signals that the thread blocks; size up to 8 bytes, as Linux. */
+int32_t guest_signal_pending_set(void *guest_set, size_t size);
+/* rt_sigtimedwait (177, 421): a signal in guest_set, with Linux siginfo
+   in guest_info (may be 0); timeout 0 waits forever.  The Linux signal,
+   -EAGAIN at the timeout, -EINTR for a handled signal outside the set or
+   a stop and continue. */
+struct timespec;
+int32_t guest_signal_timed_wait(const void *guest_set, void *guest_info,
+    const struct timespec *timeout, size_t size);
+/* Restarting a timed call that a signal without a handler interrupted
+   (guest_restart.c).  Each timed call records its deadline at entry
+   (absolute CLOCK_MONOTONIC; 0 for none, which also marks an untimed
+   form of the call); guest_restart_rewrite rewrites the call's timeout
+   argument in the rewound context to the time left (0 if past).  1 when
+   the call can be restarted, 0 when no record matches. */
+void guest_restart_deadline_set(uint32_t syscall_number,
+    const struct timespec *absolute_monotonic);
+/* The same from a relative timeout (0 for none). */
+void guest_restart_deadline_after(uint32_t syscall_number,
+    const struct timespec *relative);
+int guest_restart_rewrite(ucontext_t *context, uint32_t syscall_number);
+/* 1 when fd is an inotify fd (linux_inotify.c). */
+int linux_inotify_fd(int fd);
 struct iovec;
 int32_t linux_writev_compat(int descriptor, const struct iovec *vectors,
     int count);

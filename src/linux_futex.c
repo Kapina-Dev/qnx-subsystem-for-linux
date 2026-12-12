@@ -9,6 +9,7 @@
 #include <string.h>
 #include <time.h>
 
+#define LINUX_NR_FUTEX 240u
 #define LINUX_FUTEX_WAIT 0u
 #define LINUX_FUTEX_WAKE 1u
 #define LINUX_FUTEX_REQUEUE 3u
@@ -170,6 +171,13 @@ static int32_t futex_wait(uint32_t *address, uint32_t expected,
             return -EINVAL;
         deadline_pointer = &deadline;
     }
+    /* A restart without a handler goes on to the same deadline
+       (guest_restart.c); an absolute one restarts as it is. */
+    if (guest_timeout != 0 && absolute_clock == 0) {
+        struct timespec relative;
+        (void)load_linux_timespec(guest_timeout, &relative);
+        guest_restart_deadline_after(LINUX_NR_FUTEX, &relative);
+    } else guest_restart_deadline_set(LINUX_NR_FUTEX, 0);
     if (!private_flag) {
         struct guest_futex_key key;
         if (shared_route(address, &key)) {

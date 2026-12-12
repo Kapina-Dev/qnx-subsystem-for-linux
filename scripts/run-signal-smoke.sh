@@ -55,3 +55,16 @@ status=$?
 rm -f "$alpine_root$pid_signals_copy"
 echo "pid-signals exit=$status expected=0"
 test "$status" -eq 0 || exit "$status"
+
+# pause, rt_sigpending, rt_sigtimedwait and Linux's restart rules for a
+# wait that a signal without a handler reaches (Phase 6 part 4).
+echo "=== signal guest: signal-waits ==="
+signal_waits_copy=/tmp/linuxemu-fixture-signal-waits
+cp "$project_dir/guest-tests/fixtures/signal-waits-armhf" \
+    "$alpine_root$signal_waits_copy" || exit 2
+"$linuxemu" --linuxemu-exec "$alpine_root" / \
+    "$alpine_root$signal_waits_copy" "$signal_waits_copy"
+status=$?
+rm -f "$alpine_root$signal_waits_copy"
+echo "signal-waits exit=$status expected=0"
+test "$status" -eq 0 || exit "$status"

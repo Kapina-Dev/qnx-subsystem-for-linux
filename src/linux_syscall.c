@@ -88,6 +88,10 @@
 #define LINUX_NR_RT_SIGPROCMASK 175
 #define LINUX_NR_RT_SIGQUEUEINFO 178
 #define LINUX_NR_RT_SIGSUSPEND 179
+#define LINUX_NR_PAUSE 29
+#define LINUX_NR_RT_SIGPENDING 176
+#define LINUX_NR_RT_SIGTIMEDWAIT 177
+#define LINUX_NR_RT_SIGTIMEDWAIT_TIME64 421
 #define LINUX_NR_PREAD64 180
 #define LINUX_NR_PWRITE64 181
 #define LINUX_NR_SIGALTSTACK 186
@@ -2871,6 +2875,35 @@ static int32_t linux_cred_call(uint32_t number, const uint32_t *a)
     return result;
 }
 
+/* rt_sigtimedwait(set, info, timeout, sigsetsize), 32- or 64-bit
+   timespec; a timeout out of range is EINVAL, as Linux. */
+static int32_t timed_wait(const uint32_t *arguments, int time64)
+{
+    struct timespec timeout;
+    int64_t seconds, nanoseconds;
+    if (arguments[2] != 0) {
+        if (time64) {
+            int64_t fields[2];
+            memcpy(fields, (const void *)arguments[2], sizeof(fields));
+            seconds = fields[0];
+            nanoseconds = fields[1];
+        } else {
+            int32_t fields[2];
+            memcpy(fields, (const void *)arguments[2], sizeof(fields));
+            seconds = fields[0];
+            nanoseconds = fields[1];
+        }
+        if (seconds < 0 || nanoseconds < 0 || nanoseconds >= 1000000000 ||
+                seconds > LONG_MAX)
+            return -EINVAL;
+        timeout.tv_sec = (time_t)seconds;
+        timeout.tv_nsec = (long)nanoseconds;
+    }
+    return guest_signal_timed_wait((const void *)arguments[0],
+        (void *)arguments[1], arguments[2] != 0 ? &timeout : 0,
+        (size_t)arguments[3]);
+}
+
 void linux_syscall_dispatch(ucontext_t *context)
 {
     uint32_t number = context->uc_mcontext.cpu.gpr[7];
@@ -3566,6 +3599,19 @@ void linux_syscall_dispatch(ucontext_t *context)
         result = guest_signal_suspend(
             (const void *)context->uc_mcontext.cpu.gpr[0],
             (size_t)context->uc_mcontext.cpu.gpr[1]);
+        break;
+    case LINUX_NR_PAUSE:
+        result = guest_signal_pause();
+        break;
+    case LINUX_NR_RT_SIGPENDING:
+        result = guest_signal_pending_set(
+            (void *)context->uc_mcontext.cpu.gpr[0],
+            (size_t)context->uc_mcontext.cpu.gpr[1]);
+        break;
+    case LINUX_NR_RT_SIGTIMEDWAIT:
+    case LINUX_NR_RT_SIGTIMEDWAIT_TIME64:
+        result = timed_wait(context->uc_mcontext.cpu.gpr,
+            number == LINUX_NR_RT_SIGTIMEDWAIT_TIME64);
         break;
     case LINUX_NR_SIGALTSTACK:
         result = guest_signal_altstack(context,

@@ -622,12 +622,16 @@ in the code.
   values are emulated in Linuxemu and carried across `exec`.
 - **No parent-death notification.** `PR_SET_PDEATHSIG` is stored and
   reported, never delivered.
+  (Update 2026-12-12: Phase 6 part 4 delivers it through a watcher thread and
+  carries it across `exec`; see `docs/compatibility.md`.)
 - **Run masks.** `_NTO_TCTL_RUNMASK_GET_AND_SET` does not write back the old
   mask; the `_INHERIT` form is needed for `sched_getaffinity`.
 - **Anonymous mappings that are read-execute fail with `ENOMEM`**, so
   `mremap` and JIT paths avoid that combination.
 - **`ITIMER_VIRTUAL` is `EINVAL`**, and an armed `ITIMER_REAL` doesn't
   survive `exec`.
+  (Update 2026-12-12: `ITIMER_REAL` now survives `exec` and `PR_SET_PDEATHSIG`
+  too, Phase 6 part 4; `ITIMER_VIRTUAL` is still `EINVAL`.)
 - **`stat` timestamps are whole seconds**, so `statx` has no nanoseconds.
 - **`run-python-smoke` faults.** The phase-gate run hit a python3 SIGSEGV at
   pc `0x60067dc4` in 4 of 4 runs on the new core, and on the pre-phase core

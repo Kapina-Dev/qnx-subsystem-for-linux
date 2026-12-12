@@ -990,10 +990,7 @@ mask word, and it is written only when the call succeeds. Before, it gave
 `ENOSYS`, so no bionic program could install a handler and Android's
 `/system/bin/sh` hung running a command that forks.
 
-**Not implemented** (found in this part; it predates it):
-
-- The `pause` system call gives `ENOSYS`; musl's `pause()` makes it on
-  32-bit ARM. `sigsuspend` works.
+(`pause` was `ENOSYS` here; Phase 6 part 4 implements it.)
 
 Verified on the Passport only (QNX 8.0.0, ordinary user).
 
@@ -1101,6 +1098,123 @@ owner.
 - A writer-lock holder that died but is not yet reaped (a zombie) still
   reads as alive: other processes' owner changes wait until it is reaped.
 
+## Process lifetimes, sessions and the terminal (Phase 6 part 4)
+
+Verified on the Passport only (QNX 8.0.0, ordinary user). Fixtures:
+`waitid-clone` and `exec-lifetimes` (`run-process-smoke.sh`),
+`signal-waits` (`run-signal-smoke.sh`), `session-ctty`
+(`run-terminal-time-smoke.sh`), `socket-domain` (`run-network-smoke.sh`).
+
+**Implemented**
+
+- `waitid` (280) with `P_ALL`, `P_PID`, `P_PGID` (0 is the caller's
+  group), `WEXITED`, `WSTOPPED`, `WCONTINUED`, `WNOHANG` and `WNOWAIT`; the
+  `siginfo_t` and `rusage` are Linux's, with guest pids and uids.
+  `WNOWAIT` leaves the child waitable and keeps its guest pid. `P_PIDFD`
+  and a call with none of the three event bits are `EINVAL`.
+- `clone` without `CLONE_VM` takes any mix of `CLONE_PARENT_SETTID`,
+  `CLONE_CHILD_SETTID`, `CLONE_CHILD_CLEARTID` and `CLONE_SETTLS` with
+  exit signal `SIGCHLD` or 0.
+- `ITIMER_REAL` and `PR_SET_PDEATHSIG` survive `execve` (carried in hidden
+  `LINUXEMU_GUEST_ITIMER` and `LINUXEMU_GUEST_PDEATHSIG` variables). The
+  parent-death signal is delivered: a watcher thread, started only by a
+  process that sets one, polls the parent every 100 ms.
+- `pause` (29), `rt_sigpending` (176) and `rt_sigtimedwait` (177, and
+  `_time64` 421), including signals queued on the process. A blocked,
+  already pending signal is returned at once.
+- Linux's restart rules: a handler-less signal (default-ignore, or a stop
+  signal at `SIG_DFL`) no longer ends or lengthens a sleeping call
+  (`nanosleep`, `clock_nanosleep`, `poll`, `ppoll`, `select`, `pselect6`,
+  `futex`, `sigsuspend`, `wait4`, `waitid`, ...): the call continues with
+  the time left. Without `SA_RESTART`, a call that ran a handler still
+  gives `EINTR`.
+- `getsockopt(SOL_SOCKET, SO_DOMAIN)` (39) and `SO_PROTOCOL` (38): the
+  domain is the socket's address family, the protocol is TCP (6) for an
+  inet stream, UDP (17) for an inet datagram socket, 0 for Unix and the
+  emulated netlink sockets (`AF_NETLINK`, protocol 0). A buffer under
+  4 bytes is `EINVAL`. Python's default `forkserver` start method reads
+  `SO_DOMAIN`. Raw sockets report protocol 0, not their real one.
+- `LINUXEMU_VERBOSE` survives a guest `execve`, so the loader line is
+  printed once per image.
+
+**Limits found by this part**
+
+- Exit signal 0 children are ordinary children: the parent still gets
+  `SIGCHLD`, and any wait reaps them (Linux makes them "clone children"
+  that plain waits skip). `__WCLONE`, `__WALL` and `__WNOTHREAD` are
+  accepted and ignored. An exit signal other than `SIGCHLD` or 0, the
+  sharing flags without `CLONE_VM` (`CLONE_FILES`, `CLONE_FS`,
+  `CLONE_SIGHAND`, `CLONE_THREAD`, `CLONE_SYSVSEM`), `CLONE_PARENT`,
+  `CLONE_PIDFD` and every `CLONE_NEW*` flag are `EINVAL`. `clone3`, pidfds
+  and namespaces are not provided (`ENOSYS` or `EINVAL`).
+- QNX keeps no continued event once the child has exited: a `WCONTINUED`
+  wait on a child that already exited reports the exit.
+- QNX does not interrupt waits at a stop and continue: `epoll_wait` and
+  `epoll_pwait` run to their timeout where Linux returns `EINTR` (other
+  waits simply keep going, as on Linux).
+- `rt_sigpending` accepts a set size up to 8 bytes (as Linux) and writes
+  that many bytes; a larger size is `EINVAL`.
+- A `SIG_IGN` member of an `rt_sigtimedwait` set may be discarded by QNX at
+  generation, so it is not seen (Linux keeps it). `rt_sigtimedwait` is
+  never restarted.
+- The parent-death signal: delivered within about 100 ms by the internal
+  watcher (no per-process cost unless one is set); cleared on `fork`, on
+  an `execve` that changes credentials, and on setuid-family changes of the
+  effective or filesystem ids or when the permitted capabilities grow
+  (Linux's `commit_creds` rule). Its `si_pid` is the process itself (Linux:
+  the parent). Real-time signals 48 to 64 are accepted but not delivered
+  as parent-death signals (no QNX number). It fires when the parent
+  process dies, not when the parent thread that forked the child does
+  (Linux's thread-granular rule is not modelled).
+
+### Sessions and the controlling terminal
+
+What holds on the device (probe of 2026-12-12, v0.2.1 core, a laptop
+`ssh -tt` killed with `kill -9`; the hang-up reaches guest programs, so
+the "no SIGHUP" line in the v0.2.0 and v0.2.1 notes was wrong):
+
+| Case | Result |
+|---|---|
+| guest `bash -c` loop trapping HUP, foreground of the login shell | HUP, ended |
+| same, `exec`'d (session leader is the core) | HUP, ended |
+| interactive guest bash (`linuxemu`), foreground job trapping HUP | HUP, ended |
+| interactive guest bash, background job (`&`) trapping HUP | HUP, ended |
+| interactive guest bash, foreground and background jobs with default HUP | ended |
+| interactive guest bash, job stopped with Ctrl-Z | gone |
+| native QNX `sh`, foreground (control) | HUP, ended |
+| native QNX `sh`, background job (control) | kept running (QNX `sh` behaviour, not Linuxemu) |
+
+Pinned by the `session-ctty` fixture (checks 50 to 57):
+
+- `setsid` in a child returns its pid, makes `getsid`, `getpgrp` and
+  `getpid` equal, and a second `setsid` is `EPERM`.
+- The leader's `TIOCSCTTY` on a pty slave gives 0 and `TIOCGSID` reports
+  its pid; a non-leader member's `TIOCSCTTY` is `EPERM`. `tcsetpgrp` and
+  `tcgetpgrp` agree.
+- Closing the pty master hangs the terminal up: the session leader gets
+  `SIGHUP` within 1 s. A foreground-group member that is not the leader
+  does not get it directly, on QNX or on Linux (a shell forwards it).
+- `TIOCNOTTY` (0x5422): QNX has its own `TIOCNOTTY` (0x7471) and `tcsetsid`
+  has no inverse (`tcsetsid(fd, -1)` and `tcsetsid(fd, 0)` are `EPERM`).
+  Probed on the device: QNX's `TIOCNOTTY` from the session leader returns
+  0, after which `open("/dev/tty")` fails `ENXIO` and `tcgetsid` reads 0.
+  The guest call uses it, and a non-leader gets 0 (Linux just drops it).
+  Whether QNX also signals the foreground group (Linux sends `SIGHUP` and
+  `SIGCONT`) is not pinned.
+- `tcsetpgrp` to a group whose leader is reaped gives `ESRCH`, as on
+  Linux. QNX's own answer is `EINVAL` (found in part 1), hidden because
+  the guest pid is already released.
+
+Differences, pinned by the fixture and left for a follow-up (no hang-up
+mechanism is built in this part; roadmap):
+
+- **An orphaned stopped process group gets neither `SIGHUP` nor
+  `SIGCONT`** on QNX when its last link to the session exits (Linux sends
+  both). Measured: a stopped child in its own group, its parent exits,
+  nothing arrives within 1 s. Check 55 pins "nothing"; if QNX ever signals
+  it, the check fails and should then assert Linux's order.
+- Closing a Term49 window: pending user check (result recorded here).
+
 ## Deliberate limits
 
 Limits of the Phase 2 calls:
@@ -1157,13 +1271,12 @@ Limits of the Phase 2 calls:
   are a synthetic major/minor split of the QNX device number.
 - `cacheflush` returns `EINVAL` when start equals end, and for a range
   that spans two adjacent mappings.
-- `ITIMER_VIRTUAL` and `ITIMER_PROF` are unsupported. An armed `ITIMER_REAL`
-  is lost across `execve`.
+- `ITIMER_VIRTUAL` and `ITIMER_PROF` are unsupported. (`ITIMER_REAL` now
+  survives `execve`: Phase 6 part 4.)
 - `setpriority` is emulated inside Linuxemu and has no scheduling effect, as
-  QNX's own `getpriority`/`setpriority` are stubs. The parent-death signal
-  is stored but never delivered, because QNX has no parent-death
-  notification, and it is lost across `execve`. `sysinfo` reports no load
-  average and a process count of 1.
+  QNX's own `getpriority`/`setpriority` are stubs. `sysinfo` reports no
+  load average and a process count of 1. (The parent-death signal is
+  delivered and survives `execve` since Phase 6 part 4; see its limits.)
 - Where `faccessat2` checks permissions itself (for example with
   `AT_EMPTY_PATH`), it uses the owner and primary group only and ignores
   supplementary groups.
@@ -1333,13 +1446,11 @@ Limits of the Phase 3 part 2 calls (timerfd and signalfd):
 - **Spurious readiness.** Within one process the readiness byte can stay
   after a handler or `sigwaitinfo` consumed the signal: `poll` reports
   `POLLIN` and the read then fails `EAGAIN`.
-- **Still unimplemented.** `rt_sigpending` and `rt_sigtimedwait` return
-  `ENOSYS` (a follow-up; they must include the process queue). The
-  stop-default signals (`SIGTSTP`, `SIGTTIN`, `SIGTTOU` at `SIG_DFL`) end a
-  masked wait (`sigsuspend`, `ppoll`, ...) with a bare `EINTR`; Linux keeps
-  sleeping. The collector's race-path wake-up goes to every thread with the
-  signal unblocked and has no `SA_RESTART`, so a spurious `EINTR` is
-  possible, rarely.
+- **Spurious wake-up.** The collector's race-path wake-up goes to every
+  thread with the signal unblocked and has no `SA_RESTART`, so a spurious
+  `EINTR` is possible, rarely. (`rt_sigpending` and `rt_sigtimedwait` are
+  implemented, and a stop-default signal no longer ends a masked wait:
+  Phase 6 part 4.)
 
 Limits of the Phase 3 part 3 calls (inotify):
 

@@ -587,11 +587,12 @@ TPIDRURW must not hold persistent guest TLS. This QNX build does not context-swi
     across two adjacent mappings.
   - `statx` timestamps are whole seconds, `stx_btime` is not filled, and
     device numbers are synthetic.
-  - `ITIMER_VIRTUAL` and `ITIMER_PROF` are unsupported. `ITIMER_REAL` is
-    lost across `execve` and reported as `itimer-exec`.
+  - `ITIMER_VIRTUAL` and `ITIMER_PROF` are unsupported. `ITIMER_REAL`
+    survives `execve` (Phase 6 part 4; the `itimer-exec` report is gone).
   - Priority is emulated and has no effect (`priority-no-effect`).
-    `PR_SET_PDEATHSIG` is stored but not delivered, and is lost across
-    `execve`. Affinity uses the QNX run mask of the calling thread only.
+    `PR_SET_PDEATHSIG` is delivered by a watcher thread and survives
+    `execve` (Phase 6 part 4; the `pdeathsig-delivery` report is gone).
+    Affinity uses the QNX run mask of the calling thread only.
   - `sysinfo` reports a process count of 1 and no load average.
   - Access checks (`faccessat2`) ignore supplementary groups.
   - QNX refuses every finite `RLIMIT_FSIZE` (`rlimit-host-refused`).

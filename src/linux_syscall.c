@@ -69,6 +69,7 @@
 #define LINUX_NR_MUNMAP 91
 #define LINUX_NR_SOCKETCALL 102
 #define LINUX_NR_WAIT4 114
+#define LINUX_NR_WAITID 280
 #define LINUX_NR_FSYNC 118
 #define LINUX_NR_CLONE 120
 #define LINUX_NR_UNAME 122
@@ -239,6 +240,13 @@
 #define LINUX_WNOHANG 0x00000001u
 #define LINUX_WUNTRACED 0x00000002u
 #define LINUX_WCONTINUED 0x00000008u
+#define LINUX_WEXITED 0x00000004u
+#define LINUX_WNOWAIT 0x01000000u
+#define LINUX_WNOTHREAD 0x20000000u
+#define LINUX_WALL 0x40000000u
+#define LINUX_WCLONE 0x80000000u
+#define LINUX_CLONE_SETTLS 0x00080000u
+#define LINUX_CLONE_PARENT_SETTID 0x00100000u
 #define LINUX_CLONE_VM 0x00000100u
 #define LINUX_CLONE_VFORK 0x00004000u
 #define LINUX_CLONE_CHILD_CLEARTID 0x00200000u
@@ -583,22 +591,52 @@ static int32_t linux_fork_process(ucontext_t *context, uint32_t child_stack,
     return 0;
 }
 
-/* bionic's and glibc's fork: clone(CHILD_SETTID | CHILD_CLEARTID |
-   SIGCHLD, 0, 0, 0, ctid).  A fork whose child stores its tid at ctid (r4)
-   and registers it as its clear_child_tid: cleared and woken when a
+/* A clone without CLONE_VM: a process, forked.  Accepted: exit signal 0
+   or SIGCHLD (a 0 still signals the parent here, as a fork's child does;
+   Linux would not), CLONE_PARENT_SETTID, CLONE_CHILD_SETTID,
+   CLONE_CHILD_CLEARTID and CLONE_SETTLS; anything else is -EINVAL.
+   bionic's and glibc's fork is clone(CHILD_SETTID | CHILD_CLEARTID |
+   SIGCHLD, 0, 0, 0, ctid): the child stores its tid at ctid (r4) and
+   registers it as its clear_child_tid: cleared and woken when a
    non-main thread of the child exits, as on Linux; the process's own exit
    skips it (Linux's mm_release does too for a single-threaded exit).  A
-   ctid that isn't writable guest memory is skipped, as Linux ignores the
-   fault. */
-static int32_t linux_fork_tid(ucontext_t *context)
+   ptid or ctid that isn't writable guest memory is skipped, as Linux
+   ignores the fault.  Both copies see the child's pid at ptid. */
+static void store_guest_u32(uint32_t *address, uint32_t value)
 {
+    if (address != 0 && guest_memory_range_writable((uintptr_t)address,
+            sizeof(*address), 0) == 1)
+        *address = value;
+}
+
+static int32_t linux_clone_process(ucontext_t *context)
+{
+    const uint32_t flags = context->uc_mcontext.cpu.gpr[0];
+    const uint32_t allowed = LINUX_CLONE_PARENT_SETTID |
+        LINUX_CLONE_CHILD_SETTID | LINUX_CLONE_CHILD_CLEARTID |
+        LINUX_CLONE_SETTLS;
+    uint32_t *parent_tid = (uint32_t *)context->uc_mcontext.cpu.gpr[2];
+    uint32_t tls = context->uc_mcontext.cpu.gpr[3];
     uint32_t *child_tid = (uint32_t *)context->uc_mcontext.cpu.gpr[4];
-    int32_t result = linux_fork_process(context, 0, 0);
-    if (result == 0 && child_tid != 0 &&
-            guest_memory_range_writable((uintptr_t)child_tid,
-            sizeof(*child_tid), 0) == 1) {
-        *child_tid = (uint32_t)guest_thread_tid();
-        guest_thread_set_tid_address(child_tid);
+    int32_t result;
+
+    if ((flags & ~0xffu & ~allowed) != 0 ||
+            ((flags & 0xffu) != 0 && (flags & 0xffu) != LINUX_SIGCHLD))
+        return -EINVAL;
+    result = linux_fork_process(context, 0, 0);
+    if (result > 0) {
+        if ((flags & LINUX_CLONE_PARENT_SETTID) != 0)
+            store_guest_u32(parent_tid, (uint32_t)result);
+    } else if (result == 0) {
+        if ((flags & LINUX_CLONE_PARENT_SETTID) != 0)
+            store_guest_u32(parent_tid, (uint32_t)guest_pid_self());
+        if ((flags & LINUX_CLONE_CHILD_SETTID) != 0)
+            store_guest_u32(child_tid, (uint32_t)guest_thread_tid());
+        if ((flags & LINUX_CLONE_CHILD_CLEARTID) != 0 && child_tid != 0 &&
+                guest_memory_range_writable((uintptr_t)child_tid,
+                sizeof(*child_tid), 0) == 1)
+            guest_thread_set_tid_address(child_tid);
+        if ((flags & LINUX_CLONE_SETTLS) != 0) runtime_set_guest_tls(tls);
     }
     return result;
 }
@@ -1905,6 +1943,21 @@ static void wait_until_reaped(pid_t child)
     errno = saved_errno;
 }
 
+/* After a wait reaped an exited or killed child: gone, as on Linux once
+   wait returns; the id may be reused, unless the child led a process
+   group that still has members (the group keeps the id; liveness
+   reclaims it once empty). */
+static void reap_cleanup(pid_t qnx_child, int32_t guest_id, int host_status)
+{
+    int saved_errno = errno;
+    (void)host_status;
+    wait_until_reaped(qnx_child);
+    guest_pid_note_reaped(qnx_child, guest_id);
+    if (kill(-qnx_child, 0) != 0 && errno == ESRCH)
+        guest_pid_release(guest_id);
+    errno = saved_errno;
+}
+
 static int32_t linux_wait4(int pid, int *guest_status, uint32_t linux_options,
     void *guest_usage)
 {
@@ -1914,6 +1967,10 @@ static int32_t linux_wait4(int pid, int *guest_status, uint32_t linux_options,
     pid_t result, target = (pid_t)pid;
     int32_t id = 0;
 
+    /* __WALL, __WCLONE and __WNOTHREAD only widen or narrow which of the
+       caller's children count (clone children, other threads'): every
+       child here is one ordinary process. */
+    linux_options &= ~(LINUX_WALL | LINUX_WCLONE | LINUX_WNOTHREAD);
     if ((linux_options &
             ~(LINUX_WNOHANG | LINUX_WUNTRACED | LINUX_WCONTINUED)) != 0)
         return -EINVAL;
@@ -1976,16 +2033,8 @@ static int32_t linux_wait4(int pid, int *guest_status, uint32_t linux_options,
             }
         }
     }
-    if (result != 0 && (WIFEXITED(host_status) || WIFSIGNALED(host_status))) {
-        int saved_errno = errno;
-        wait_until_reaped(result);
-        /* Gone, as on Linux once wait returns: the id may be reused,
-           unless the child led a process group that still has members
-           (the group keeps the id; liveness reclaims it once empty). */
-        guest_pid_note_reaped(result, id);
-        if (kill(-result, 0) != 0 && errno == ESRCH) guest_pid_release(id);
-        errno = saved_errno;
-    }
+    if (result != 0 && (WIFEXITED(host_status) || WIFSIGNALED(host_status)))
+        reap_cleanup(result, id, host_status);
     if (result != 0 && guest_status != 0)
         *guest_status = linux_wait_status(host_status);
     if (result != 0 && guest_usage != 0) {
@@ -1994,6 +2043,143 @@ static int32_t linux_wait4(int pid, int *guest_status, uint32_t linux_options,
         linux_rusage_store(guest_usage, &usage);
     }
     return result == 0 ? 0 : id;
+}
+
+/* waitid(2): idtype 0 P_ALL, 1 P_PID, 2 P_PGID (P_PIDFD is not
+   supported).  As wait4, find the child with WNOWAIT first for its guest
+   id, then (unless the guest asked for WNOWAIT, which must leave the
+   child and its guest pid alone) consume that child's event.  Writes a
+   Linux siginfo_t: signo@0 errno@4 code@8 pid@12 uid@16 status@20. */
+static int32_t linux_waitid(uint32_t idtype, int32_t id, void *guest_info,
+    uint32_t options, void *guest_usage)
+{
+    uint32_t *words = guest_info;
+    struct rusage usage;
+    idtype_t type;
+    id_t group = 0;
+    int host_events = 0, host_options;
+    unsigned not_ready = 0;
+    int32_t guest_id = 0;
+    int32_t code, status;
+    uint32_t uid;
+    siginfo_t information;
+    pid_t child;
+
+    options &= ~(LINUX_WALL | LINUX_WCLONE | LINUX_WNOTHREAD);
+    if ((options & ~(LINUX_WEXITED | LINUX_WUNTRACED | LINUX_WCONTINUED |
+            LINUX_WNOHANG | LINUX_WNOWAIT)) != 0 ||
+            (options & (LINUX_WEXITED | LINUX_WUNTRACED |
+            LINUX_WCONTINUED)) == 0)
+        return -EINVAL;
+    if ((options & LINUX_WEXITED) != 0) host_events |= WEXITED;
+    if ((options & LINUX_WUNTRACED) != 0) host_events |= WSTOPPED;
+#ifdef WCONTINUED
+    if ((options & LINUX_WCONTINUED) != 0) host_events |= WCONTINUED;
+#else
+    if ((options & LINUX_WCONTINUED) != 0) return -EINVAL;
+#endif
+    host_options = host_events;
+    if ((options & LINUX_WNOHANG) != 0) host_options |= WNOHANG;
+    switch (idtype) {
+    case 0:
+        type = P_ALL;
+        break;
+    case 1: {
+        enum guest_pid_kind kind;
+        pid_t qnx;
+        int qnx_tid;
+        if (id <= 0) return -EINVAL;
+        if (guest_pid_resolve(id, &qnx, &qnx_tid, &kind) != 0 ||
+                kind != GUEST_PID_PROCESS)
+            return -ECHILD;
+        type = P_PID;
+        group = (id_t)qnx;
+        break;
+    }
+    case 2:
+        type = P_PGID;
+        if (id < 0) return -EINVAL;
+        if (id == 0) group = (id_t)getpgrp();
+        else {
+            pid_t qnx = guest_pid_to_qnx(id);
+            if (qnx < 0) return -ECHILD;
+            group = (id_t)qnx;
+        }
+        break;
+    default:
+        return -EINVAL;
+    }
+    for (;;) {
+        int reaped;
+        memset(&information, 0, sizeof(information));
+        if (waitid(type, group, &information, host_options | WNOWAIT) != 0)
+            return -(int32_t)linux_errno_number(errno);
+        if (information.si_pid <= 0) {              /* WNOHANG */
+            memset(words, 0, 128);
+            return 0;
+        }
+        child = information.si_pid;
+        guest_id = guest_pid_peek(child, 0);
+        if (guest_id < 0) guest_id = guest_pid_id(child, 0);
+        if (guest_id < 0) return guest_id;          /* table full */
+        if ((options & LINUX_WNOWAIT) != 0) break;
+        uid = 0;
+        {
+            uint32_t ids[4];
+            if (guest_pid_cred(guest_id, ids) == 0) uid = ids[0];
+            else uid = guest_cred_self()->uid[0];
+        }
+        {
+            siginfo_t taken;
+            memset(&taken, 0, sizeof(taken));
+            reaped = waitid(P_PID, (id_t)child, &taken,
+                host_events | WNOHANG);
+            if (reaped == 0 && taken.si_pid == child) {
+                information = taken;
+                break;
+            }
+            /* Another guest thread took it: look again. */
+            if (reaped != 0 && errno != ECHILD)
+                return -(int32_t)linux_errno_number(errno);
+            /* Not reportable yet (QNX teardown timing): don't spin hot. */
+            if (reaped == 0) {
+                const struct timespec step = { 0, 1000000 };
+                if (++not_ready < 100) sched_yield();
+                else nanosleep(&step, 0);
+            }
+        }
+    }
+    if ((options & LINUX_WNOWAIT) != 0) {
+        uint32_t ids[4];
+        if (guest_pid_cred(guest_id, ids) == 0) uid = ids[0];
+        else uid = guest_cred_self()->uid[0];
+    }
+    switch (information.si_code) {
+    case CLD_EXITED: code = 1; break;
+    case CLD_KILLED: code = 2; break;
+    case CLD_DUMPED: code = 3; break;
+    case CLD_TRAPPED: code = 4; break;
+    case CLD_STOPPED: code = 5; break;
+    case CLD_CONTINUED: code = 6; break;
+    default: code = information.si_code; break;
+    }
+    status = information.si_status;
+    if (code != 1) status = host_signal_to_linux(status);
+    memset(words, 0, 128);
+    words[0] = 17;                                  /* SIGCHLD */
+    words[2] = (uint32_t)code;
+    words[3] = (uint32_t)guest_id;
+    words[4] = uid;
+    words[5] = (uint32_t)status;
+    if ((options & LINUX_WNOWAIT) == 0 && (code == 1 || code == 2 ||
+            code == 3))
+        reap_cleanup(child, guest_id, 0);
+    if (guest_usage != 0) {
+        if (getrusage(RUSAGE_CHILDREN, &usage) != 0)
+            return -(int32_t)linux_errno_number(errno);
+        linux_rusage_store(guest_usage, &usage);
+    }
+    return 0;
 }
 
 static int32_t linux_uname(void *guest_buffer)
@@ -3208,17 +3394,16 @@ void linux_syscall_dispatch(ucontext_t *context)
             context->uc_mcontext.cpu.gpr[2],
             (void *)context->uc_mcontext.cpu.gpr[3]);
         break;
+    case LINUX_NR_WAITID:
+        result = linux_waitid(context->uc_mcontext.cpu.gpr[0],
+            (int32_t)context->uc_mcontext.cpu.gpr[1],
+            (void *)context->uc_mcontext.cpu.gpr[2],
+            context->uc_mcontext.cpu.gpr[3],
+            (void *)context->uc_mcontext.cpu.gpr[4]);
+        break;
     case LINUX_NR_CLONE:
-        if ((context->uc_mcontext.cpu.gpr[0] & ~0xffu) == 0 &&
-            ((context->uc_mcontext.cpu.gpr[0] & 0xffu) != 0 &&
-            (context->uc_mcontext.cpu.gpr[0] & 0xffu) != 17u))
-            result = -EINVAL;
-        else if ((context->uc_mcontext.cpu.gpr[0] & ~0xffu) == 0)
-            result = linux_fork_process(context, 0, 0);
-        else if (context->uc_mcontext.cpu.gpr[0] ==
-                (LINUX_CLONE_CHILD_SETTID | LINUX_CLONE_CHILD_CLEARTID |
-                LINUX_SIGCHLD))
-            result = linux_fork_tid(context);
+        if ((context->uc_mcontext.cpu.gpr[0] & LINUX_CLONE_VM) == 0)
+            result = linux_clone_process(context);
         else if (context->uc_mcontext.cpu.gpr[0] ==
                 (LINUX_CLONE_VM | LINUX_CLONE_VFORK | LINUX_SIGCHLD)) {
             result = linux_fork_process(context,

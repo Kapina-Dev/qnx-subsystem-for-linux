@@ -2,8 +2,12 @@
 #include "guest_cred.h"
 #include "guest_fd.h"
 #include "guest_pid.h"
+#include "linux_procfs_process.h"
 
 #include <errno.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
 #include <fcntl.h>
@@ -386,18 +390,6 @@ static int32_t itimer_host_failure(uint32_t number, uint32_t which,
     return -(int32_t)linux_errno_number(errno);
 }
 
-/* Linux keeps an armed ITIMER_REAL across execve; QNX drops it.  When the
-   guest execs with a timer armed, record it as unsupported (detail
-   itimer-exec, not an error: errno 0) and let the exec proceed.  Carrying
-   the timer over is Phase 6 work. */
-void linux_resource_note_exec(const uint32_t args[6])
-{
-    struct itimerval value;
-    if (getitimer(ITIMER_REAL, &value) != 0) return;
-    if (value.it_value.tv_sec == 0 && value.it_value.tv_usec == 0) return;
-    linux_report_unsupported(11, 0, "itimer-exec", args);
-}
-
 static int32_t linux_getitimer(uint32_t number, uint32_t which,
     uint32_t *guest, const uint32_t *args)
 {
@@ -418,8 +410,8 @@ static int32_t linux_getitimer(uint32_t number, uint32_t which,
     return 0;
 }
 
-/* Limit: an armed ITIMER_REAL does not survive execve on QNX, unlike Linux
-   (see linux_resource_note_exec). */
+/* QNX drops an armed ITIMER_REAL at execve, Linux keeps it: the exec
+   carries it (linux_resource_exec_variables, linux_resource_restore). */
 static int32_t linux_setitimer(uint32_t number, uint32_t which,
     const uint32_t *guest_new, uint32_t *guest_old, const uint32_t *args)
 {
@@ -745,25 +737,234 @@ static int32_t linux_capset(struct linux_cap_header *header,
         prm[e] = data[e * 3 + 1];
         inh[e] = data[e * 3 + 2];
     }
-    return guest_cred_capset(guest_cred_self(), eff, prm, inh);
+    {
+        struct guest_cred before = *guest_cred_self();
+        result = guest_cred_capset(guest_cred_self(), eff, prm, inh);
+        if (result == 0 &&
+                guest_cred_privilege_changed(&before, guest_cred_self()))
+            linux_resource_credentials_changed();
+    }
+    return result;
 }
 
 /* ---- prctl ---- */
 
 static int linux_dumpable = 1;
-static int linux_pdeathsig;
 
-/* Linux clears the parent-death signal in a fork child. */
+/*
+ * The parent-death signal.  QNX has no parent-death notification (procmgr
+ * events cover daemon death only), so a watcher thread, started on the
+ * first non-zero PR_SET_PDEATHSIG (or by a value carried over execve),
+ * checks getppid() every 100 ms; once the recorded parent is gone (QNX
+ * reparents an orphan to 1) it sends the signal to its own process the
+ * way an outside kill does, and stops.  It catches a parent killed with
+ * SIGKILL too.  It is internal (named LINUXEMU_INTERNAL_THREAD_PREFIX, so
+ * /proc/<pid>/task hides it), blocks every signal, is no guest thread
+ * (never a signal target, no robust list), and _exit ends it with the
+ * process.  A process that never sets the signal has no thread.
+ *
+ * The recorded parent is the QNX parent at the first PR_SET_PDEATHSIG:
+ * 0 none recorded, 1 the parent was already gone (never fires, as on
+ * Linux).  The ints are shared with the watcher: __sync reads, writes
+ * followed by __sync_synchronize.
+ */
+#define PDEATH_POLL_NS 100000000L
+static int linux_pdeathsig;
+static int pdeath_parent;
+static int pdeath_watcher_started;
+static pthread_t pdeath_watcher;
+
+static int pdeath_load(int *value)
+{
+    return __sync_fetch_and_add(value, 0);
+}
+
+static void pdeath_store(int *variable, int value)
+{
+    *(volatile int *)variable = value;
+    __sync_synchronize();
+}
+
+static void pdeath_send(int linux_signal)
+{
+    int host_signal = guest_signal_to_host(linux_signal);
+    if (host_signal != 0) (void)kill(getpid(), host_signal);
+}
+
+static void *pdeath_watch(void *argument)
+{
+    (void)argument;
+    (void)pthread_setname_np(pthread_self(),
+        LINUXEMU_INTERNAL_THREAD_PREFIX "pdeathsig");
+    for (;;) {
+        struct timespec interval = { 0, PDEATH_POLL_NS };
+        int linux_signal;
+        (void)nanosleep(&interval, 0);
+        linux_signal = pdeath_load(&linux_pdeathsig);
+        if (linux_signal == 0) continue;
+        if ((int)getppid() == pdeath_load(&pdeath_parent)) continue;
+        /* Sent first: an execve racing this carries the old parent and
+           the new image sends it again rather than never.  The parent is
+           now 1, so a later PR_SET_PDEATHSIG never fires. */
+        pdeath_send(linux_signal);
+        pdeath_store(&pdeath_parent, 1);
+        break;
+    }
+    return 0;
+}
+
+/* Starts the watcher once per process.  From prctl this runs inside the
+   SIGILL dispatch: like the signalfd collector's start, this
+   pthread_create (which may allocate) is an accepted exception to the
+   no-malloc rule for dispatch paths, once per process, with every signal
+   blocked around it.  A failed start leaves the signal stored but not
+   delivered; the next PR_SET_PDEATHSIG tries again. */
+static void pdeath_watcher_start(void)
+{
+    pthread_attr_t attributes;
+    sigset_t all, old;
+    int error;
+    if (!__sync_bool_compare_and_swap(&pdeath_watcher_started, 0, 1)) return;
+    sigfillset(&all);
+    pthread_attr_init(&attributes);
+    pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+    pthread_sigmask(SIG_SETMASK, &all, &old);
+    error = pthread_create(&pdeath_watcher, &attributes, pdeath_watch, 0);
+    pthread_sigmask(SIG_SETMASK, &old, 0);
+    pthread_attr_destroy(&attributes);
+    if (error != 0) {
+        pdeath_store(&pdeath_watcher_started, 0);
+        return;
+    }
+    /* Named here too: the thread's own call leaves a short unnamed window
+       in which /proc readers would count it. */
+    (void)pthread_setname_np(pdeath_watcher,
+        LINUXEMU_INTERNAL_THREAD_PREFIX "pdeathsig");
+}
+
+static void pdeath_set(int linux_signal)
+{
+    if (linux_signal != 0)
+        (void)__sync_bool_compare_and_swap(&pdeath_parent, 0,
+            (int)getppid());
+    pdeath_store(&linux_pdeathsig, linux_signal);
+    if (linux_signal != 0 && pdeath_load(&pdeath_parent) > 1)
+        pdeath_watcher_start();
+}
+
+/* Linux clears the parent-death signal in a fork child.  QNX's fork copies
+   only the calling thread, so the child has no watcher either. */
 void linux_resource_after_fork(void)
 {
     linux_pdeathsig = 0;
+    pdeath_parent = 0;
+    pdeath_watcher_started = 0;
+}
+
+/* Linux clears it when the effective or filesystem ids or the permitted
+   capabilities change (commit_creds).  The watcher idles. */
+void linux_resource_credentials_changed(void)
+{
+    pdeath_store(&linux_pdeathsig, 0);
+}
+
+/*
+ * Linux keeps an armed ITIMER_REAL and the parent-death signal across
+ * execve; QNX drops the timer and the core's state.  The values go to the
+ * new image in hidden variables (the caller drops the parent-death one
+ * when the exec changes credentials):
+ *   LINUXEMU_GUEST_ITIMER=<value us>,<interval us>
+ *   LINUXEMU_GUEST_PDEATHSIG=<linux signal>,<parent QNX pid>
+ * Returns how many were filled; an empty string is one not set.
+ */
+int linux_resource_exec_variables(char *itimer, size_t itimer_size,
+    char *pdeathsig, size_t pdeathsig_size)
+{
+    struct itimerval value;
+    int filled = 0;
+    int linux_signal = pdeath_load(&linux_pdeathsig);
+    if (itimer_size != 0) itimer[0] = '\0';
+    if (pdeathsig_size != 0) pdeathsig[0] = '\0';
+    /* QNX fails getitimer with EINVAL while the process never made a
+       timer: nothing armed. */
+    if (getitimer(ITIMER_REAL, &value) == 0 &&
+            (value.it_value.tv_sec != 0 || value.it_value.tv_usec != 0)) {
+        int length = snprintf(itimer, itimer_size,
+            "LINUXEMU_GUEST_ITIMER=%lld,%lld",
+            (long long)value.it_value.tv_sec * 1000000LL +
+                value.it_value.tv_usec,
+            (long long)value.it_interval.tv_sec * 1000000LL +
+                value.it_interval.tv_usec);
+        if (length > 0 && (size_t)length < itimer_size) filled++;
+        else if (itimer_size != 0) itimer[0] = '\0';
+    }
+    if (linux_signal != 0) {
+        int length = snprintf(pdeathsig, pdeathsig_size,
+            "LINUXEMU_GUEST_PDEATHSIG=%d,%d", linux_signal,
+            pdeath_load(&pdeath_parent));
+        if (length > 0 && (size_t)length < pdeathsig_size) filled++;
+        else if (pdeathsig_size != 0) pdeathsig[0] = '\0';
+    }
+    return filled;
+}
+
+/* At start-up, before guest code: the timer re-armed, less the time
+   since the execve (QNX restarts the process's start time there), and a
+   value used up by then re-arms with 1 us, so SIGALRM still comes; the
+   parent-death signal set again.  When the recorded parent died during
+   the exec the signal goes at once. */
+void linux_resource_restore(const char *itimer, const char *pdeathsig)
+{
+    char *end;
+    if (itimer != 0 && itimer[0] != '\0') {
+        long long value = strtoll(itimer, &end, 10), interval;
+        if (*end == ',') {
+            const char *next = end + 1;
+            interval = strtoll(next, &end, 10);
+            if (end != next && *end == '\0' && interval >= 0) {
+                struct itimerval timer;
+                struct timespec now;
+                uint64_t started = procfs_process_identity_once(getpid());
+                if (started != 0 &&
+                        clock_gettime(CLOCK_REALTIME, &now) == 0) {
+                    uint64_t at = (uint64_t)now.tv_sec * 1000000000ULL +
+                        (uint64_t)now.tv_nsec;
+                    if (at > started) value -= (long long)((at - started) /
+                        1000ULL);
+                }
+                if (value <= 0) value = 1;
+                timer.it_value.tv_sec = (time_t)(value / 1000000LL);
+                timer.it_value.tv_usec = (long)(value % 1000000LL);
+                timer.it_interval.tv_sec = (time_t)(interval / 1000000LL);
+                timer.it_interval.tv_usec = (long)(interval % 1000000LL);
+                (void)setitimer(ITIMER_REAL, &timer, 0);
+            }
+        }
+    }
+    if (pdeathsig != 0 && pdeathsig[0] != '\0') {
+        long linux_signal = strtol(pdeathsig, &end, 10), parent;
+        if (*end == ',' && linux_signal > 0 && linux_signal <= LINUX_NSIG) {
+            const char *next = end + 1;
+            parent = strtol(next, &end, 10);
+            if (end != next && *end == '\0' && parent >= 0) {
+                pdeath_store(&pdeath_parent, (int)parent);
+                pdeath_store(&linux_pdeathsig, (int)linux_signal);
+                if (parent > 1) {
+                    if ((long)getppid() == parent) pdeath_watcher_start();
+                    else {
+                        pdeath_store(&pdeath_parent, 1);
+                        pdeath_send((int)linux_signal);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /* prctl options bionic and glibc/musl use.  PR_SET_VMA (anonymous mapping
    names) is not available here: EINVAL, as on a Linux kernel without
    CONFIG_ANON_VMA_NAME.  Unknown options are EINVAL, as on Linux.
-   PR_SET_PDEATHSIG is stored but QNX has no parent-death notification
-   (procmgr events cover daemon death only), so the signal is never sent. */
+   PR_SET_PDEATHSIG: see pdeath_watch above. */
 static int32_t linux_prctl(const uint32_t *args)
 {
     char name[16];
@@ -781,14 +982,11 @@ static int32_t linux_prctl(const uint32_t *args)
         return 0;
     case LINUX_PR_SET_PDEATHSIG:
         if (args[1] > LINUX_NSIG) return -LINUX_EINVAL;
-        linux_pdeathsig = (int)args[1];
-        if (args[1] != 0)
-            linux_report_unsupported(LINUX_NR_PRCTL, 0,
-                "pdeathsig-delivery", args);
+        pdeath_set((int)args[1]);
         return 0;
     case LINUX_PR_GET_PDEATHSIG:
         if (args[1] == 0) return -EFAULT;
-        *(int32_t *)(uintptr_t)args[1] = linux_pdeathsig;
+        *(int32_t *)(uintptr_t)args[1] = pdeath_load(&linux_pdeathsig);
         return 0;
     case LINUX_PR_GET_KEEPCAPS:
         if (guest_cred_host_mode()) goto unknown;

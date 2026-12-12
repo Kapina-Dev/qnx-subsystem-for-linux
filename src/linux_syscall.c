@@ -1840,15 +1840,9 @@ static int32_t linux_execve(const char *guest_path, char *const guest_argv[],
     char *const guest_envp[])
 {
     char host_path[PATH_MAX];
-    uint32_t report_args[6] = { (uint32_t)(uintptr_t)guest_path,
-        (uint32_t)(uintptr_t)guest_argv, (uint32_t)(uintptr_t)guest_envp,
-        0, 0, 0 };
 
     if (guest_path_resolve(guest_path, 0, host_path, sizeof(host_path)) != 0)
         return -(int32_t)linux_errno_number(errno);
-    /* Known limit: QNX drops an armed ITIMER_REAL at exec, Linux keeps it.
-       Record it for LINUXEMU_DIAGNOSTICS; the exec itself proceeds. */
-    linux_resource_note_exec(report_args);
     guest_process_exec(host_path, guest_path, guest_argv, guest_envp);
     return -(int32_t)linux_errno_number(errno);
 }
@@ -2848,16 +2842,32 @@ static int32_t linux_cred_call_inner(uint32_t number, const uint32_t *a)
 
 static int32_t linux_cred_call(uint32_t number, const uint32_t *a)
 {
-    int32_t result = linux_cred_call_inner(number, a);
+    struct guest_cred before;
+    uid_t host_euid;
+    gid_t host_egid;
+    int32_t result;
     switch (number) {
     case LINUX_NR_SETUID32: case LINUX_NR_SETGID32:
     case LINUX_NR_SETREUID32: case LINUX_NR_SETREGID32:
     case LINUX_NR_SETRESUID32: case LINUX_NR_SETRESGID32:
-        if (result >= 0) guest_cred_publish();
+    case LINUX_NR_SETFSUID32: case LINUX_NR_SETFSGID32:
         break;
     default:
-        break;
+        return linux_cred_call_inner(number, a);
     }
+    before = *guest_cred_self();
+    host_euid = geteuid();
+    host_egid = getegid();
+    result = linux_cred_call_inner(number, a);
+    if (number != LINUX_NR_SETFSUID32 && number != LINUX_NR_SETFSGID32 &&
+            result >= 0)
+        guest_cred_publish();
+    /* A change of the effective or fs ids clears the parent-death signal,
+       as on Linux. */
+    if (guest_cred_host_mode() ?
+            geteuid() != host_euid || getegid() != host_egid :
+            guest_cred_privilege_changed(&before, guest_cred_self()))
+        linux_resource_credentials_changed();
     return result;
 }
 

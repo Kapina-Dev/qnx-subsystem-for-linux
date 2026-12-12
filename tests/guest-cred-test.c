@@ -382,6 +382,38 @@ static int capset_high_bits(void)
     return 0;
 }
 
+static int privilege_changed(void)
+{
+    struct guest_cred old, next;
+    uint32_t eff[2] = { 1, 0 }, prm[2] = { 1, 0 }, inh[2] = { 0, 0 };
+
+    guest_cred_root(&old);
+    next = old;
+    CHECK(!guest_cred_privilege_changed(&old, &next));
+    /* A plain exec as full root keeps everything. */
+    guest_cred_exec(&next, 0755, 0, 0, 0);
+    CHECK(!guest_cred_privilege_changed(&old, &next));
+    next = old;
+    CHECK(guest_cred_setresuid(&next, 1000, 1000, 1000) == 0);
+    CHECK(guest_cred_privilege_changed(&old, &next));
+    next = old;
+    (void)guest_cred_setfsgid(&next, 5);
+    CHECK(guest_cred_privilege_changed(&old, &next));
+    /* Dropping capabilities is no change; raising them is. */
+    next = old;
+    CHECK(guest_cred_capset(&next, eff, prm, inh) == 0);
+    CHECK(!guest_cred_privilege_changed(&old, &next));
+    old = next;
+    guest_cred_exec(&next, 0755, 0, 0, 0);
+    CHECK(guest_cred_privilege_changed(&old, &next));
+    /* A real uid change alone is none. */
+    guest_cred_root(&old);
+    next = old;
+    CHECK(guest_cred_setresuid(&next, 1000, K, K) == 0);
+    CHECK(!guest_cred_privilege_changed(&old, &next));
+    return 0;
+}
+
 struct test_case {
     const char *name;
     int (*fn)(void);
@@ -397,6 +429,7 @@ static const struct test_case cases[] = {
     {"exec_nnp", exec_nnp}, {"exec_plain_drop", exec_plain_drop},
     {"encode_round_trip", encode_round_trip},
     {"access_rules", access_rules},
+    {"privilege_changed", privilege_changed},
 };
 
 int main(int argc, char **argv)

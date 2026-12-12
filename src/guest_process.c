@@ -28,6 +28,9 @@ static char comm_variable[48];
 static char nice_variable[48];
 static char oom_variable[48];
 static char pending_variable[80];
+/* ITIMER_REAL and the parent-death signal (linux_resource_exec_variables). */
+static char itimer_variable[64];
+static char pdeathsig_variable[64];
 /* Close-on-exec fds the new image closes (guest_fd_exec_defer_cloexec). */
 static char exec_close_variable[32 + GUEST_EXEC_CLOSE_MAX * 5];
 static char diagnostics_variable[PATH_MAX + 32];
@@ -285,6 +288,16 @@ int guest_process_retry_load(char *const arguments[])
     snprintf(pid_variable, sizeof(pid_variable), "%d",
         (int)guest_pid_self());
     if (setenv("LINUXEMU_GUEST_PID", pid_variable, 1) != 0) return -1;
+    /* The restored ITIMER_REAL runs on: carry what is left of it (the
+       parent-death variable stays as it came). */
+    (void)linux_resource_exec_variables(itimer_variable,
+        sizeof(itimer_variable), pdeathsig_variable,
+        sizeof(pdeathsig_variable));
+    if (itimer_variable[0] != '\0') {
+        if (putenv(itimer_variable) != 0) return -1;
+    } else {
+        unsetenv("LINUXEMU_GUEST_ITIMER");
+    }
     marked = guest_pid_exec_begin(guest_pid_self()) == 0;
     execve(emulator_path, arguments, environ);
     saved_errno = errno;
@@ -364,6 +377,9 @@ int guest_process_exec(const char *host_executable, const char *guest_executable
     size_t i;
     size_t host_index;
     int shebang, pid_marked;
+    /* Linux clears the parent-death signal when the exec changes ids or
+       raises capabilities (a setuid/setgid file); host mode keeps it. */
+    int credentials_change = 0;
     sigset_t trap_signals;
     sigset_t old_mask;
 
@@ -459,6 +475,8 @@ int guest_process_exec(const char *host_executable, const char *guest_executable
         }
         guest_cred_exec(&next, file_mode, file_uid, file_gid,
             guest_no_new_privs);
+        credentials_change = guest_cred_privilege_changed(guest_cred_self(),
+            &next);
         memcpy(cred_variable, "LINUXEMU_GUEST_CRED=", 20);
         if (guest_cred_encode(&next, cred_variable + 20,
                 sizeof(cred_variable) - 20) <= 0) {
@@ -500,6 +518,15 @@ int guest_process_exec(const char *host_executable, const char *guest_executable
     if (guest_signal_exec_pending(pending_variable,
             sizeof(pending_variable)) > 0)
         host_environment[environment_count++] = pending_variable;
+    /* QNX drops an armed ITIMER_REAL and the core's parent-death signal at
+       exec; Linux keeps both. */
+    (void)linux_resource_exec_variables(itimer_variable,
+        sizeof(itimer_variable), pdeathsig_variable,
+        sizeof(pdeathsig_variable));
+    if (itimer_variable[0] != '\0')
+        host_environment[environment_count++] = itimer_variable;
+    if (pdeathsig_variable[0] != '\0' && !credentials_change)
+        host_environment[environment_count++] = pdeathsig_variable;
     host_environment[environment_count] = 0;
 
     host_arguments[0] = emulator_path;

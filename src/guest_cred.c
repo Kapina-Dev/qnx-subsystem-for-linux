@@ -383,6 +383,16 @@ void guest_cred_exec(struct guest_cred *c, uint32_t file_mode,
     c->keepcaps = 0;
 }
 
+int guest_cred_privilege_changed(const struct guest_cred *old_cred,
+    const struct guest_cred *new_cred)
+{
+    return old_cred->uid[1] != new_cred->uid[1] ||
+        old_cred->gid[1] != new_cred->gid[1] ||
+        old_cred->uid[3] != new_cred->uid[3] ||
+        old_cred->gid[3] != new_cred->gid[3] ||
+        !subset(new_cred->prm, old_cred->prm);
+}
+
 /*
  * Encoding: "1" then comma-separated lower-case hex words: uid[4], gid[4],
  * group_count, the groups, eff[2], prm[2], inh[2], bnd[2], keepcaps.

@@ -59,6 +59,10 @@ int32_t guest_cred_capbset_drop(struct guest_cred *c, int cap);
 /* Linux's exec transform; mode/uid/gid are the executable's (stored owner). */
 void guest_cred_exec(struct guest_cred *c, uint32_t file_mode,
     uint32_t file_uid, uint32_t file_gid, int no_new_privs);
+/* Linux's commit_creds test for clearing the parent-death signal: the
+   effective or fs ids differ, or the permitted capabilities grew. */
+int guest_cred_privilege_changed(const struct guest_cred *old_cred,
+    const struct guest_cred *new_cred);
 /* One printable token without spaces (the LINUXEMU_GUEST_CRED value). */
 int guest_cred_encode(const struct guest_cred *c, char *out, size_t size);
 int guest_cred_decode(struct guest_cred *c, const char *text); /* 0/-1 */

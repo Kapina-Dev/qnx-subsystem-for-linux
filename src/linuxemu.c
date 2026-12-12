@@ -124,6 +124,9 @@ int main(int argc, char **argv)
     /* Signals pending at the old image's execve, pending again under the
        inherited blocked set; the probe below must not unblock them. */
     guest_signal_restore_pending(getenv("LINUXEMU_GUEST_PENDING"));
+    /* ITIMER_REAL and the parent-death signal the old image had. */
+    linux_resource_restore(getenv("LINUXEMU_GUEST_ITIMER"),
+        getenv("LINUXEMU_GUEST_PDEATHSIG"));
     /* After the diagnostics start: a failed frame probe is reported. */
     guest_signal_frame_probe();
     guest_signal_queue_defaults();
@@ -145,6 +148,8 @@ int main(int argc, char **argv)
        the re-raised signals again. */
     unsetenv("LINUXEMU_GUEST_PENDING");
     unsetenv("LINUXEMU_GUEST_PID");
+    unsetenv("LINUXEMU_GUEST_ITIMER");
+    unsetenv("LINUXEMU_GUEST_PDEATHSIG");
     /* The old image's close-on-exec fds, kept open until now so that its
        peers see them close only once a signal reaches this image. */
     guest_fd_exec_close_deferred(getenv("LINUXEMU_GUEST_EXEC_CLOSE"));

@@ -339,6 +339,7 @@ int guest_signal_return(ucontext_t *context, int realtime);
 int32_t guest_signal_altstack(ucontext_t *context, const void *guest_stack,
     void *guest_old_stack);
 int guest_signal_from_host(int host_signal);
+int guest_signal_to_host(int linux_signal);
 /* Checks once, at start-up, where QNX's signal frame keeps the mask that
    SignalReturn restores (guest_signal.c). */
 void guest_signal_frame_probe(void);
@@ -420,8 +421,16 @@ int32_t linux_poll_mask_begin(const void *guest_set, uint32_t size,
 void linux_poll_mask_end(struct linux_poll_mask *mask, int interrupted);
 int32_t linux_resource_syscall(uint32_t number, uint32_t args[6]);
 int linux_resource_memory(uint64_t *total, uint64_t *free_bytes);
-void linux_resource_note_exec(const uint32_t args[6]);
 void linux_resource_after_fork(void);
+/* ITIMER_REAL and the parent-death signal across execve: the hidden
+   variables for the new image (empty string = not set; returns how many
+   were filled), restored once at start-up before guest code. */
+int linux_resource_exec_variables(char *itimer, size_t itimer_size,
+    char *pdeathsig, size_t pdeathsig_size);
+void linux_resource_restore(const char *itimer, const char *pdeathsig);
+/* The guest's effective or fs ids or permitted capabilities changed:
+   clears the parent-death signal, as Linux does. */
+void linux_resource_credentials_changed(void);
 /* The calling thread's CPU affinity as sched_getaffinity gives it: fills
    up to capacity 32-bit words and returns how many describe the CPUs, or 0
    when QNX gives no answer. */

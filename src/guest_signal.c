@@ -89,6 +89,12 @@ static int linux_signal_to_host(int number)
     }
 }
 
+/* The host signal for a Linux one, 0 when it has none. */
+int guest_signal_to_host(int linux_signal)
+{
+    return linux_signal_to_host(linux_signal);
+}
+
 int guest_signal_from_host(int number)
 {
     int signal_number;

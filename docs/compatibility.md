@@ -1184,7 +1184,7 @@ the "no SIGHUP" line in the v0.2.0 and v0.2.1 notes was wrong):
 | native QNX `sh`, foreground (control) | HUP, ended |
 | native QNX `sh`, background job (control) | kept running (QNX `sh` behaviour, not Linuxemu) |
 
-Pinned by the `session-ctty` fixture (checks 50 to 57):
+Pinned by the `session-ctty` fixture (checks 50 to 59):
 
 - `setsid` in a child returns its pid, makes `getsid`, `getpgrp` and
   `getpid` equal, and a second `setsid` is `EPERM`.
@@ -1192,15 +1192,24 @@ Pinned by the `session-ctty` fixture (checks 50 to 57):
   its pid; a non-leader member's `TIOCSCTTY` is `EPERM`. `tcsetpgrp` and
   `tcgetpgrp` agree.
 - Closing the pty master hangs the terminal up: the session leader gets
-  `SIGHUP` within 1 s. A foreground-group member that is not the leader
-  does not get it directly, on QNX or on Linux (a shell forwards it).
+  `SIGHUP` within 1 s (check 54). A foreground-group member that is not the
+  leader gets nothing in the following 300 ms, also asserted on QNX; on
+  Linux 6.1 it was measured once on a laptop and behaved the same (a shell
+  forwards the signal), which is not pinned.
 - `TIOCNOTTY` (0x5422): QNX has its own `TIOCNOTTY` (0x7471) and `tcsetsid`
   has no inverse (`tcsetsid(fd, -1)` and `tcsetsid(fd, 0)` are `EPERM`).
   Probed on the device: QNX's `TIOCNOTTY` from the session leader returns
   0, after which `open("/dev/tty")` fails `ENXIO` and `tcgetsid` reads 0.
-  The guest call uses it, and a non-leader gets 0 (Linux just drops it).
-  Whether QNX also signals the foreground group (Linux sends `SIGHUP` and
-  `SIGCONT`) is not pinned.
+  The guest call, from the session leader on its own terminal, uses it and
+  then sends `SIGHUP` and `SIGCONT` to the terminal's foreground group, as
+  Linux does (check 56: a foreground member sees `H` then `C` within 1 s).
+  A descriptor that is no terminal, or another session's, is `ENOTTY`
+  (check 59, a pipe). A non-leader does not call QNX's `TIOCNOTTY` (it
+  might detach the whole session): it gets 0 when the descriptor is its
+  session's terminal, else `ENOTTY` (check 58: the call returns 0 and the
+  leader's `/dev/tty` still opens). Linux also clears that process's own
+  terminal; here nothing is dropped for the non-leader, so its `/dev/tty`
+  may still open (not tested).
 - `tcsetpgrp` to a group whose leader is reaped gives `ESRCH`, as on
   Linux. QNX's own answer is `EINVAL` (found in part 1), hidden because
   the guest pid is already released.

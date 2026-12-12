@@ -12,13 +12,18 @@
  *      pid; a non-leader member's TIOCSCTTY is EPERM
  *   53 tcsetpgrp(slave, member_group) then tcgetpgrp returns it
  *   54 hang-up: the master closes; the session leader (SIGHUP handler)
- *      gets SIGHUP within 1 s.  A foreground-group member does not, as on
- *      Linux (a shell forwards it); that is reported, not asserted
+ *      gets SIGHUP within 1 s, and a foreground-group member that is not
+ *      the leader (it has the handler too) gets nothing in the next
+ *      300 ms (a shell forwards it)
  *   55 an orphaned stopped group gets neither SIGHUP nor SIGCONT within
  *      1 s: QNX does not send them (Linux does; a QNX difference, pinned,
  *      roadmap follow-up)
- *   56 TIOCNOTTY from the leader gives 0 and open("/dev/tty") then fails
- *      ENXIO
+ *   56 TIOCNOTTY from the leader gives 0, open("/dev/tty") then fails
+ *      ENXIO, and a foreground-group member (SIGHUP and SIGCONT handlers)
+ *      gets SIGHUP then SIGCONT within 1 s
+ *   58 TIOCNOTTY from a non-leader member gives 0 and the leader's
+ *      terminal still opens through /dev/tty
+ *   59 TIOCNOTTY on a descriptor that is no terminal (a pipe) is ENOTTY
  *   57 tcsetpgrp to a group whose leader is reaped is ESRCH (as Linux;
  *      QNX's own answer, EINVAL, is hidden by the guest pid translation)
  */
@@ -212,9 +217,9 @@ static int check_hangup(void)
             _exit(WEXITSTATUS(status));
         fail(50, "leader never became ready");
     }
-    /* The member's handler is installed before the leader is ready (the
-       member answered the leader before 'R'); the leader's own was set
-       first.  Closing the master hangs the terminal up. */
+    /* The leader's handler is installed first, and the member inherits it
+       through fork; both are in place before the leader is ready.
+       Closing the master hangs the terminal up. */
     close(master);
     hups = read_within(hup[0], got, 2, 1000);
     got[hups < 0 ? 0 : hups] = '\0';
@@ -222,6 +227,14 @@ static int check_hangup(void)
     if (hups < 1 || got[0] != 'L') {
         kill(pid, SIGKILL);
         fail(54, "SIGHUP not delivered to the leader within 1 s");
+    }
+    if (hups == 1 && read_within(hup[0], got + 1, 1, 300) != 0) {
+        kill(pid, SIGKILL);
+        fail(54, "a non-leader member got SIGHUP too");
+    }
+    if (hups > 1) {
+        kill(pid, SIGKILL);
+        fail(54, "a non-leader member got SIGHUP too");
     }
     kill(pid, SIGKILL);
     waitpid(pid, &status, 0);
@@ -287,10 +300,15 @@ static int check_notty(void)
     pid = fork();
     if (pid < 0) fail(50, "fork");
     if (pid == 0) {
-        int slave, tty;
+        int slave, tty, order[2], answer[2], plain[2];
+        char got[4], verdict;
+        int have;
+        pid_t member;
         close(master);
         signal(SIGHUP, SIG_IGN);
         signal(SIGCONT, SIG_IGN);
+        if (pipe(order) != 0 || pipe(answer) != 0 || pipe(plain) != 0)
+            fail(50, "pipe");
         if (setsid() < 0) fail(50, "setsid");
         slave = open(slave_name, O_RDWR);
         if (slave < 0) fail(50, "open slave");
@@ -298,10 +316,41 @@ static int check_notty(void)
         tty = open("/dev/tty", O_RDWR);
         if (tty < 0) fail(56, "/dev/tty before TIOCNOTTY");
         close(tty);
+        member = fork();
+        if (member < 0) fail(50, "fork member");
+        if (member == 0) {
+            close(order[0]);
+            close(answer[0]);
+            order_write = order[1];
+            handler(SIGHUP, on_hup);
+            handler(SIGCONT, on_cont);
+            /* 58: a non-leader member gives its terminal up */
+            verdict = ioctl(slave, TIOCNOTTY, 0) == 0 ? 'm' : 'x';
+            (void)!write(answer[1], &verdict, 1);
+            for (;;) pause();
+        }
+        close(answer[1]);
+        if (read_within(answer[0], &verdict, 1, 5000) != 1 || verdict != 'm')
+            fail(58, "TIOCNOTTY from a non-leader member");
+        tty = open("/dev/tty", O_RDWR);
+        if (tty < 0) fail(58, "leader's /dev/tty after a member's TIOCNOTTY");
+        close(tty);
+        /* 59: not a terminal */
+        errno = 0;
+        if (ioctl(plain[0], TIOCNOTTY, 0) != -1 || errno != ENOTTY)
+            fail(59, "TIOCNOTTY on a pipe");
+        /* 56: the leader gives it up */
         if (ioctl(slave, TIOCNOTTY, 0) != 0) fail(56, "TIOCNOTTY");
         errno = 0;
         tty = open("/dev/tty", O_RDWR);
         if (tty >= 0 || errno != ENXIO) fail(56, "/dev/tty after TIOCNOTTY");
+        have = read_within(order[0], got, 2, 1000);
+        kill(member, SIGKILL);
+        got[have < 0 ? 0 : have] = '\0';
+        if (have != 2 || got[0] != 'H' || got[1] != 'C') {
+            fprintf(stderr, "session-ctty: member got \"%s\"\n", got);
+            fail(56, "foreground group SIGHUP then SIGCONT");
+        }
         _exit(0);
     }
     if (waitpid(pid, &status, 0) != pid) fail(50, "waitpid");

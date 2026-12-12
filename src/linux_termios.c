@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -193,13 +194,35 @@ int32_t linux_ioctl(int fd, uint32_t request, void *guest_argument)
         if (getsid(0) == getpid() && tcgetsid(fd) == getpid()) return 0;
         return -(int32_t)linux_errno_number(EPERM);
     case LINUX_TIOCNOTTY:
-        /* QNX's own TIOCNOTTY gives the terminal up (probed: the leader's
-           later open("/dev/tty") fails ENXIO).  Linux answers 0 to a
-           non-leader that merely drops it, whatever QNX says. */
-        if (ioctl(fd, TIOCNOTTY, 0) == 0) return 0;
-        if (getsid(0) != getpid() && errno != EBADF)
+        {
+            pid_t terminal_session, foreground;
+            /* A non-leader only drops its own tie to the terminal on
+               Linux, and QNX's TIOCNOTTY would detach the whole session,
+               so it is not called: 0 if this is the caller's session
+               terminal, else ENOTTY (EBADF passes through). */
+            if (getsid(0) != getpid()) {
+                terminal_session = tcgetsid(fd);
+                if (terminal_session < 0)
+                    return errno == EBADF ? -EBADF : -ENOTTY;
+                return terminal_session == getsid(0) ? 0 : -ENOTTY;
+            }
+            /* The session leader: QNX's own TIOCNOTTY (probed: a later
+               open("/dev/tty") fails ENXIO), then what Linux's
+               disassociate_ctty does, SIGHUP and SIGCONT to the
+               foreground group. */
+            terminal_session = tcgetsid(fd);
+            if (terminal_session < 0)
+                return errno == EBADF ? -EBADF : -ENOTTY;
+            if (terminal_session != getsid(0)) return -ENOTTY;
+            foreground = tcgetpgrp(fd);
+            if (ioctl(fd, TIOCNOTTY, 0) != 0)
+                return -(int32_t)linux_errno_number(errno);
+            if (foreground > 0) {
+                kill(-foreground, SIGHUP);
+                kill(-foreground, SIGCONT);
+            }
             return 0;
-        return -(int32_t)linux_errno_number(errno);
+        }
     case LINUX_TIOCGWINSZ:
         if (guest_argument == 0) return -EFAULT;
         if (ioctl(fd, TIOCGWINSZ, &window) != 0)

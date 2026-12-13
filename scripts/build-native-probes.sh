@@ -109,6 +109,10 @@ set -x
 "$cc" $common_flags -std=gnu99 -marm -DGUEST_CRED_TESTING=1 \
     -I"$project_dir/src" -o "$project_dir/build/guest-cred-test" \
     "$project_dir/tests/guest-cred-test.c" "$project_dir/src/guest_cred.c"
+"$cc" $common_flags -std=gnu99 -marm -I"$project_dir/src" \
+    -o "$project_dir/build/guest-restart-test" \
+    "$project_dir/tests/guest-restart-test.c" \
+    "$project_dir/src/guest_restart.c"
 "$cc" $common_flags -std=gnu99 -marm -DGUEST_OWNER_TESTING=1 \
     -I"$project_dir/src" -o "$project_dir/build/guest-owner-test" \
     "$project_dir/tests/guest-owner-test.c" \
@@ -174,4 +178,5 @@ set +x
 "$sdk_root/bin/readelf" -h "$project_dir/build/guest-futex-test"
 "$sdk_root/bin/readelf" -h "$project_dir/build/guest-cred-test"
 "$sdk_root/bin/readelf" -h "$project_dir/build/guest-owner-test"
+"$sdk_root/bin/readelf" -h "$project_dir/build/guest-restart-test"
 "$sdk_root/bin/readelf" -l "$project_dir/build/guest-tests/write-exit"

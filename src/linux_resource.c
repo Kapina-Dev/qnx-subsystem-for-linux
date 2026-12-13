@@ -763,9 +763,9 @@ static int linux_dumpable = 1;
  * (never a signal target, no robust list), and _exit ends it with the
  * process.  A process that never sets the signal has no thread.
  *
- * The recorded parent is the QNX parent at the first PR_SET_PDEATHSIG:
- * 0 none recorded, 1 the parent was already gone (never fires, as on
- * Linux).  The ints are shared with the watcher: __sync reads, writes
+ * The recorded parent is the QNX parent when PR_SET_PDEATHSIG last armed
+ * it from 0: 0 none recorded, 1 the parent was already gone (never fires,
+ * as on Linux).  The ints are shared with the watcher: __sync reads, writes
  * followed by __sync_synchronize.
  */
 #define PDEATH_POLL_NS 100000000L
@@ -842,11 +842,13 @@ static void pdeath_watcher_start(void)
         LINUXEMU_INTERNAL_THREAD_PREFIX "pdeathsig");
 }
 
+/* Arming from 0 records the parent of now: one recorded at an earlier
+   arm may have died while the signal was 0, and Linux would not send it
+   for that parent. */
 static void pdeath_set(int linux_signal)
 {
-    if (linux_signal != 0)
-        (void)__sync_bool_compare_and_swap(&pdeath_parent, 0,
-            (int)getppid());
+    if (linux_signal != 0 && pdeath_load(&linux_pdeathsig) == 0)
+        pdeath_store(&pdeath_parent, (int)getppid());
     pdeath_store(&linux_pdeathsig, linux_signal);
     if (linux_signal != 0 && pdeath_load(&pdeath_parent) > 1)
         pdeath_watcher_start();

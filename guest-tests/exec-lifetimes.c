@@ -9,9 +9,10 @@
  * Checks (the exit code is the check number, also printed on stderr with
  * errno; alarm(20) ends a hang with SIGALRM):
  *   10 setup failed (fork, pipe, execve, sigaction)
- *   20 setitimer(ITIMER_REAL, 1.5 s) then execve: the new image's
- *      getitimer shows 0 < value <= 1.5 s, and SIGALRM arrives 1.0-2.0 s
- *      after the original arm
+ *   20 1 s after the fork, setitimer(ITIMER_REAL, 1.5 s) then execve:
+ *      the new image's getitimer shows 0 < value <= 1.5 s, and SIGALRM
+ *      arrives 1.0-2.0 s after the original arm (an early one means the
+ *      core counted the time before the arm too)
  *   21 PR_SET_PDEATHSIG(SIGUSR1) then execve: PR_GET_PDEATHSIG reads
  *      SIGUSR1
  *   22 A -> B -> C; C sets PR_SET_PDEATHSIG(SIGUSR1); B kills itself with
@@ -26,6 +27,10 @@
  *      PR_GET_PDEATHSIG reads 0 (skipped when not root)
  *   27 PR_SET_PDEATHSIG set after the parent already died (getppid() 1):
  *      no signal within 500 ms
+ *   28 as 22, but C execs itself after PR_SET_PDEATHSIG(SIGUSR1): the new
+ *      image's handler writes a byte A sees within 1000 ms of B's SIGKILL
+ *   29 C sets PR_SET_PDEATHSIG(SIGUSR1) then 0, its parent exits, and C
+ *      sets SIGUSR1 again (getppid() 1 by then): no signal within 300 ms
  */
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -141,6 +146,9 @@ static void itimer_exec(void)
     struct itimerval value;
     char armed[32];
     char *arguments[4];
+    /* Away from the fork, so that a start time counted from the fork
+       rather than the execve shows up as an early SIGALRM. */
+    sleep_ms(1000);
     memset(&value, 0, sizeof(value));
     value.it_value.tv_sec = 1;
     value.it_value.tv_usec = 500000;
@@ -202,11 +210,37 @@ static int pdeath_get(void)
     return 0;
 }
 
-/* ---- 22, 23: delivery when the parent goes ---- */
+/* ---- 22, 23, 28: delivery when the parent goes ---- */
 
-/* A (the caller) -> B -> C.  C arms SIGUSR1 and tells B; B then dies
-   (SIGKILL or _exit); A reaps B and waits for C's handler byte. */
-static void orphan_delivery(int check, int kill_parent)
+/* C's side once armed: the handler, the ready byte, then the wait. */
+static void orphan_wait(int check, int data, int ready)
+{
+    char byte;
+    signal_pipe = data;
+    catch_signal(10, SIGUSR1);
+    if (pdeathsig() != SIGUSR1) {
+        errno = 0;
+        fail(check, "PR_GET_PDEATHSIG is not SIGUSR1");
+    }
+    if (write(ready, "r", 1) != 1) fail(10, "write ready");
+    wait_signal();
+    byte = getppid() == 1 ? 'p' : 'q';
+    (void)write(data, &byte, 1);
+    _exit(0);
+}
+
+/* 28: the image C execs into (argv: mode, data fd, ready fd). */
+static int pdeath_exec_wait(const char *data_text, const char *ready_text)
+{
+    alarm(10);  /* not left behind if no signal comes */
+    orphan_wait(28, atoi(data_text), atoi(ready_text));
+    return 0;
+}
+
+/* A (the caller) -> B -> C.  C arms SIGUSR1 (and, with exec_child, execs
+   itself) and tells B; B then dies (SIGKILL or _exit); A reaps B and
+   waits for C's handler byte. */
+static void orphan_delivery(int check, int kill_parent, int exec_child)
 {
     int data[2], ready[2], status;
     pid_t b;
@@ -220,17 +254,26 @@ static void orphan_delivery(int check, int kill_parent)
         c = fork();
         if (c < 0) _exit(10);
         if (c == 0) {
-            alarm(10);  /* not left behind if no signal comes */
             close(ready[0]);
-            signal_pipe = data[1];
-            catch_signal(10, SIGUSR1);
+            if (exec_child) {
+                char data_text[16], ready_text[16];
+                char *arguments[5];
+                if (prctl(PR_SET_PDEATHSIG, SIGUSR1, 0, 0, 0) != 0)
+                    fail(check, "PR_SET_PDEATHSIG");
+                snprintf(data_text, sizeof(data_text), "%d", data[1]);
+                snprintf(ready_text, sizeof(ready_text), "%d", ready[1]);
+                arguments[0] = (char *)self_path;
+                arguments[1] = "pdeath-exec-wait";
+                arguments[2] = data_text;
+                arguments[3] = ready_text;
+                arguments[4] = 0;
+                execv(self_path, arguments);
+                fail(10, "execv");
+            }
+            alarm(10);  /* not left behind if no signal comes */
             if (prctl(PR_SET_PDEATHSIG, SIGUSR1, 0, 0, 0) != 0)
                 fail(check, "PR_SET_PDEATHSIG");
-            if (write(ready[1], "r", 1) != 1) fail(10, "write ready");
-            wait_signal();
-            byte = getppid() == 1 ? 'p' : 'q';
-            (void)write(data[1], &byte, 1);
-            _exit(0);
+            orphan_wait(check, data[1], ready[1]);
         }
         close(data[1]);
         close(ready[1]);
@@ -258,8 +301,9 @@ static void orphan_delivery(int check, int kill_parent)
     }
 }
 
-static void delivery_killed(void) { orphan_delivery(22, 1); }
-static void delivery_exited(void) { orphan_delivery(23, 0); }
+static void delivery_killed(void) { orphan_delivery(22, 1, 0); }
+static void delivery_exited(void) { orphan_delivery(23, 0, 0); }
+static void delivery_after_exec(void) { orphan_delivery(28, 1, 1); }
 
 /* ---- 24: the watcher is invisible and not inherited ---- */
 
@@ -415,17 +459,74 @@ static void parent_gone(void)
     }
 }
 
+/* ---- 29: re-armed after a disarmed parent death ---- */
+
+static void rearm_orphan(void)
+{
+    int data[2], ready[2];
+    pid_t p;
+    char byte;
+    if (pipe(data) != 0 || pipe(ready) != 0) fail(10, "pipe");
+    p = fork();
+    if (p < 0) fail(10, "fork");
+    if (p == 0) {
+        pid_t c;
+        close(data[0]);
+        close(ready[1]);
+        c = fork();
+        if (c < 0) _exit(10);
+        if (c == 0) {
+            long long start;
+            close(ready[0]);
+            if (prctl(PR_SET_PDEATHSIG, SIGUSR1, 0, 0, 0) != 0) _exit(29);
+            if (prctl(PR_SET_PDEATHSIG, 0, 0, 0, 0) != 0) _exit(29);
+            byte = 'r';
+            (void)write(data[1], &byte, 1);
+            start = now_ns();
+            while (getppid() != 1) {
+                if (now_ns() - start > 5000000000LL) _exit(10);
+                sleep_ms(10);
+            }
+            catch_signal(10, SIGUSR1);
+            if (prctl(PR_SET_PDEATHSIG, SIGUSR1, 0, 0, 0) != 0) _exit(29);
+            sleep_ms(300);
+            byte = got_signal ? 's' : 'k';
+            (void)write(data[1], &byte, 1);
+            _exit(0);
+        }
+        /* Exits once C is armed and disarmed again. */
+        (void)read(ready[0], &byte, 1);
+        _exit(0);
+    }
+    close(data[1]);
+    close(ready[0]);
+    if (read_byte(data[0], 5000) != 'r') {
+        errno = 0;
+        fail(29, "no ready byte from the orphan");
+    }
+    close(ready[1]);
+    (void)waitpid(p, 0, 0);
+    byte = read_byte(data[0], 8000);
+    if (byte != 'k') {
+        errno = 0;
+        fail(29, byte == 's' ? "re-armed signal sent for the dead parent" :
+            "no report from the orphan");
+    }
+}
+
 int main(int argc, char **argv)
 {
     static void (*const checks[])(void) = { itimer_exec, pdeath_exec,
         delivery_killed, delivery_exited, watcher_hidden, armed_exit,
-        credential_clear, parent_gone };
+        credential_clear, parent_gone, delivery_after_exec, rearm_orphan };
     unsigned i;
     self_path = argv[0];
     if (argc > 2 && strcmp(argv[1], "itimer-child") == 0)
         return itimer_child(argv[2]);
     alarm(20);
     if (argc > 1 && strcmp(argv[1], "pdeath-get") == 0) return pdeath_get();
+    if (argc > 3 && strcmp(argv[1], "pdeath-exec-wait") == 0)
+        return pdeath_exec_wait(argv[2], argv[3]);
     for (i = 0; i != sizeof(checks) / sizeof(checks[0]); ++i) {
         int code = run_check(checks[i]);
         if (code != 0) return code;

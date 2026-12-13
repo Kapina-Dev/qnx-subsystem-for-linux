@@ -68,3 +68,11 @@ status=$?
 rm -f "$alpine_root$signal_waits_copy"
 echo "signal-waits exit=$status expected=0"
 test "$status" -eq 0 || exit "$status"
+
+# A restarted timed call's argument register put back (Phase 6 part 4),
+# natively.
+echo "=== native: guest-restart-test ==="
+"$project_dir/build/guest-restart-test"
+status=$?
+echo "guest-restart-test exit=$status expected=0"
+test "$status" -eq 0 || exit "$status"

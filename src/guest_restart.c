@@ -16,6 +16,14 @@
  * instead.  The record is per thread and names the call that made it: a
  * rewrite for any other call (no record, or one left by an earlier call)
  * refuses, and the call returns EINTR as before.
+ *
+ * Linux ARM keeps r1-r6 across svc, and inline-asm syscall wrappers rely
+ * on it, so an argument register changed for the restart (clock_nanosleep
+ * r2, futex r3, poll r2) is kept here with the svc's pc and sp and put
+ * back when the restarted call returns (guest_restart_returned).  One
+ * kept register per thread: a handler run before the restarted svc whose
+ * own call is restarted takes the slot, and the outer call then keeps the
+ * changed register (as it keeps the shared time-left copy).
  */
 #include "linuxemu.h"
 
@@ -39,6 +47,12 @@ static __thread struct {
     int timed;
     struct timespec deadline;
     int64_t left[2];                    /* the guest-visible copy */
+    uint32_t kept_number;               /* 0: no register kept */
+    unsigned kept_index;
+    uint32_t kept_value;                /* the guest's own value */
+    uint32_t kept_written;              /* what the rewrite put there */
+    uint32_t kept_pc;                   /* the svc's return address */
+    uint32_t kept_sp;
 } restart;
 
 void guest_restart_deadline_set(uint32_t syscall_number,
@@ -112,6 +126,33 @@ static uint32_t own_copy(const struct timespec *value, int time64)
     return address;
 }
 
+/* Sets an argument register for the restart, keeping the guest's value. */
+static void replace_register(uint32_t *registers, uint32_t syscall_number,
+    unsigned index, uint32_t value)
+{
+    restart.kept_number = syscall_number;
+    restart.kept_index = index;
+    restart.kept_value = registers[index];
+    restart.kept_written = value;
+    restart.kept_pc = registers[15];
+    restart.kept_sp = registers[13];
+    registers[index] = value;
+}
+
+void guest_restart_returned(ucontext_t *context, uint32_t syscall_number)
+{
+    uint32_t *registers;
+    if (restart.kept_number == 0) return;
+    registers = context->uc_mcontext.cpu.gpr;
+    if (restart.kept_number != syscall_number ||
+            registers[15] != restart.kept_pc ||
+            registers[13] != restart.kept_sp ||
+            registers[restart.kept_index] != restart.kept_written)
+        return;
+    registers[restart.kept_index] = restart.kept_value;
+    restart.kept_number = 0;
+}
+
 int guest_restart_rewrite(ucontext_t *context, uint32_t syscall_number)
 {
     uint32_t *registers = context->uc_mcontext.cpu.gpr;
@@ -126,18 +167,19 @@ int guest_restart_rewrite(ucontext_t *context, uint32_t syscall_number)
         return 1;
     case LINUX_NR_CLOCK_NANOSLEEP:
     case LINUX_NR_CLOCK_NANOSLEEP_TIME64:
-        registers[2] = own_copy(&left,
-            syscall_number == LINUX_NR_CLOCK_NANOSLEEP_TIME64);
+        replace_register(registers, syscall_number, 2, own_copy(&left,
+            syscall_number == LINUX_NR_CLOCK_NANOSLEEP_TIME64));
         return 1;
     case LINUX_NR_FUTEX:
-        registers[3] = own_copy(&left, 0);
+        replace_register(registers, syscall_number, 3, own_copy(&left, 0));
         return 1;
     case LINUX_NR_POLL: {
         /* Whole milliseconds, rounded up as poll's own timeout. */
         int64_t milliseconds = (int64_t)left.tv_sec * 1000 +
             (left.tv_nsec + 999999) / 1000000;
-        registers[2] = (uint32_t)(milliseconds > INT32_MAX ? INT32_MAX :
-            milliseconds);
+        replace_register(registers, syscall_number, 2,
+            (uint32_t)(milliseconds > INT32_MAX ? INT32_MAX :
+            milliseconds));
         return 1;
     }
     case LINUX_NR_PPOLL:

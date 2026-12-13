@@ -1722,7 +1722,9 @@ int32_t guest_signal_timed_wait(const void *guest_set, void *guest_info,
     siginfo_t information;
     int has_information = 0, error;
     int32_t result = 0;
-    if (guest_set == 0 || size != sizeof(set)) return -EINVAL;
+    /* Linux checks the size first, then copies the set in. */
+    if (size != sizeof(set)) return -EINVAL;
+    if (guest_set == 0) return -EFAULT;
     memcpy(set, guest_set, sizeof(set));
     set[0] &= ~((1u << (9 - 1)) | (1u << (19 - 1)));
     if (timeout != 0) {

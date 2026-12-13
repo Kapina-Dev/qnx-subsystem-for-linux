@@ -313,6 +313,9 @@ void guest_restart_deadline_set(uint32_t syscall_number,
 void guest_restart_deadline_after(uint32_t syscall_number,
     const struct timespec *relative);
 int guest_restart_rewrite(ucontext_t *context, uint32_t syscall_number);
+/* After every dispatched call, with the context's pc past the svc: puts
+   back an argument register that a rewrite changed for this call. */
+void guest_restart_returned(ucontext_t *context, uint32_t syscall_number);
 /* 1 when fd is an inotify fd (linux_inotify.c). */
 int linux_inotify_fd(int fd);
 struct iovec;

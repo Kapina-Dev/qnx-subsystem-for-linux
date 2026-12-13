@@ -172,6 +172,7 @@ static void trap_handler(int sig, siginfo_t *info, void *argument)
         if (syscall_number == 175u)
             guest_signal_apply_frame_mask(info);
         context->uc_mcontext.cpu.gpr[15] = (uint32_t)(pc + width);
+        guest_restart_returned(context, syscall_number);
         /* A delivered handler runs with its sa_mask (and the signal)
            blocked on the host too, until its sigreturn. */
         if (guest_signal_deliver_pending(context, syscall_number,

@@ -3905,3 +3905,59 @@ bash's `exit` is not seen as end of file on the pty master within 5 s, and
 **Follow-up, not fixed.** QNX sends nothing to an orphaned stopped process
 group (Linux sends `SIGHUP` then `SIGCONT`); pinned by `session-ctty`
 check 55.
+
+## 2026-12-13: a live guest resolv.conf (v0.2.3)
+
+Design `docs/superpowers/specs/2026-12-13-live-resolv-conf-design.md`,
+plan `docs/superpowers/plans/2026-12-13-live-resolv-conf.md`.
+
+**Where the phone keeps its DNS servers.** QNX `confstr(_CS_RESOLVE)`
+(`getconf _CS_RESOLVE`) gives one `nameserver_<ip>` line per server and
+follows the active network: on Wi-Fi (`bcm0`) the router, on mobile data
+(`msm0`) two carrier servers. PPS `/pps/services/networking/status_public`
+carries the same list as `nameservers:json:[…]` with `default_interface`.
+QNX has no `/etc/resolv.conf`; `/var/run/resolv.conf` is not readable by
+the app user.
+
+**What landed.** `/proc/linuxemu/resolv.conf` (read-only, regenerated on
+every open from `_CS_RESOLVE`; a comment line when there are none; its
+times are the current time). The installer links `/etc/resolv.conf` to it
+unless `DNS_SERVER` is set. The Python smoke resolves through it instead
+of a fixed home resolver, so its HTTPS check (`python_ssl`) is an end-to-end
+lookup through the live file. `procfs-basic` check 30's `/proc` listing
+gains `linuxemu`.
+
+**Tests.** Host `resolv-format-test` (9 cases: one, none, many with IPv6,
+other lines skipped, no trailing newline, empty value, too small);
+guest `resolv-live` checks 1–8 in `run-network-smoke.sh` (text equals the
+runner's rendering of `getconf`, 0444, write `EACCES`, `/proc/linuxemu`
+listing, through a symlink, `/proc` lists it, mtime is now and moves on).
+Installer into a scratch prefix: live → symlink and `wget` works;
+`DNS_SERVER=1.1.1.1` → plain file.
+
+**Network switch on the device.** A logger sampled `_CS_RESOLVE`, PPS, the
+guest file (through a scratch install of the new core) and a guest
+`nslookup` every 3 s for 101 samples while the user switched Wi-Fi off and
+on twice: the guest file matched QNX's list in every sample (router on
+Wi-Fi, the two carrier servers on mobile data), and all 26 lookups over
+mobile data were answered by the carrier server. The phone's clock jumped
+by about two hours at the first switch (network time). The user's own
+check first ran in the normal (v0.2.2, plain file) install by mistake and
+saw the old server, as expected there.
+
+**Final review** (whole branch): 0 Critical, 0 Important, 6 Minor. One
+minor was re-graded and fixed: every `/proc` node has the boot time as its
+mtime, and Go (every 5 s) and glibc reload `resolv.conf` only when that
+changes, so they would never have seen a switch; the file now reports the
+current time (`resolv-live` check 8, failed first). Deferred: the
+`_CS_RESOLVE` text growing between the two `confstr` calls can cut the
+last line for one read; host scripts treat the test rootfs's
+`resolv.conf` as a regular file (inert while it has none); the fixture has
+no `getaddrinfo` check of its own (`python_ssl` and the installer cover
+it); the runner parses `getconf` the way the formatter does; the Python
+smoke no longer honours `DNS_SERVER`.
+
+Full regression (core sha256 fbfd2e81…1a41, built from f41e165):
+`linuxemu_full_regression_failures=0`, all 21 suites `ok`,
+`rootfs_world_restore=ok`, `rootfs_resolver_restore=ok`,
+`rootfs_package_count=16`.

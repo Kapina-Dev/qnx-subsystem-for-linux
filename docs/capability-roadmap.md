@@ -1286,13 +1286,13 @@ Releases stayed in the 0.1 series until Node.js ran (v0.2.0). What shipped:
 | v0.2.0 | 2026-12-06 | Node.js: conditional TLS reads, `madvise`, TCP keepalive tuning |
 | v0.2.1 | 2026-12-09 | X11 clients on XSDL: `poll` reports only requested events, `/dev/tty` |
 | v0.2.2 | 2026-12-13 | Phase 6 part 4: `waitid`, `pause`, `rt_sigtimedwait`, parent-death signal and `ITIMER_REAL` across `exec`, `TIOCNOTTY` |
+| v0.2.3 | 2026-12-13 | A live guest `resolv.conf`: DNS follows the phone's network |
 
 Next:
 
 | Release | Capability |
 | --- | --- |
-| next | A live guest `resolv.conf` |
-| later | Phase 7 filesystem and networking depth |
+| next | Phase 7 filesystem and networking depth |
 | v1.0 | The near-term workload matrix passing, a documented application matrix, a stable installer |
 
 ## After v1.0

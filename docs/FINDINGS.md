@@ -3857,7 +3857,24 @@ unsupported diagnostics report, which part 4 removed on purpose (spec).
 Fixed in b5990df (the smoke check now asserts the report stays gone); the
 smoke then had 0 failures and the full regression was run again.
 
-Full regression: RESULT_PLACEHOLDER
+The second run stopped at `run-procfs-smoke`: `procfs-self` check 29 and
+`procfs-others` check 41 found a start time (`stat` field 22) past
+`/proc/uptime`. The pre-part core failed the same way, so this predates
+part 4: the device had been up about 18 hours, and the core took the boot
+instant from the syspage's `boot_time`, which is whole seconds and misses
+later clock adjustments, about 2 s off by then (and growing: after the
+first fix `procfs-system` check 12, `btime` against `time - uptime`,
+failed too). Fixed in 505fe39: the boot instant is now realtime less the
+time since boot (as Linux derives `btime`), for `btime` and every start
+time, and a start time past now is clamped to now. The procfs suite then
+had 0 failures, and the three fixtures passed 3 times each. The `/proc`
+nodes' own file times still use the syspage value (cosmetic).
+
+Full regression (third run, core sha256 51e86dac…74a6, built from
+505fe39): `linuxemu_full_regression_failures=0`, all 21 suites `ok`,
+`rootfs_world_restore=ok`, `rootfs_resolver_restore=ok`,
+`rootfs_package_count=16`. The speed figures below were taken on the
+core before the procfs fix, which touches no fork or exec path.
 
 **Speed** (5 rounds, cores alternated, test rootfs via `--linuxemu-exec`,
 timed with `/proc/uptime`, medians, ms):

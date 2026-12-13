@@ -1235,7 +1235,7 @@ on branch `phase6d-process-lifetimes`. This closes Phase 6. Design and plan:
   Term49 window kills the processes without it.
 
 **Gate results** (`FINDINGS.md`, 2026-12-13 Phase 6 part 4): whole-branch
-review 0 Critical, 0 Important, 6 Minor, all fixed; speed against the
+review 0 Critical, 0 Important, 6 Minor (5 fixed, 1 documented); speed against the
 pre-part core -0.7% on fork plus exec and +0.5% on bare fork (inside the
 5% budget); full regression result in FINDINGS.
 

@@ -51,6 +51,12 @@ saved copy.
 - A restarted `clock_nanosleep`, `futex` or `poll` keeps the program's
   registers, as Linux does.
 
+### `/proc` times
+
+- `/proc/<pid>/stat`'s start time and `/proc/stat`'s `btime` follow the
+  phone's adjusted clock. After a day or so of uptime they were seconds
+  off, and a process could seem to start in the future.
+
 ### Terminals and sockets
 
 - `TIOCNOTTY` gives up the controlling terminal: from the session leader it
@@ -96,7 +102,8 @@ program can't save its state at that point.
 
 ## Validation
 
-Full regression: RESULT_PLACEHOLDER
+Full regression on the Passport: all 21 suites pass
+(`linuxemu_full_regression_failures=0`).
 
 Each part-4 area has a guest test that fails on v0.2.1's core:
 `waitid-clone`, `exec-lifetimes`, `signal-waits`, `session-ctty` and

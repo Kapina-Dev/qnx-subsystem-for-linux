@@ -23,14 +23,25 @@ alpinx
 ```
 
 The default prefix is `/accounts/1000/shared/misc/linuxemu`. Override it with
-`LINUXEMU_PREFIX` or `--prefix`. The guest's `/etc/resolv.conf` lists the
-phone's current DNS servers (QNX `getconf _CS_RESOLVE`), so the install works
-on Wi-Fi, a hotspot or mobile data. Override them with `DNS_SERVER`, for
-example:
+`LINUXEMU_PREFIX` or `--prefix`.
+
+DNS follows the phone's network. The guest's `/etc/resolv.conf` is a link
+to `/proc/linuxemu/resolv.conf`, which Linuxemu fills on every read with
+the phone's current DNS servers (QNX `getconf _CS_RESOLVE`). Switching
+between Wi-Fi, a hotspot and mobile data needs no reinstall, and programs
+that are already running pick up the new servers. To use your own servers
+instead, replace the link with a plain file inside `alpinx`:
 
 ```sh
-DNS_SERVER=192.168.1.1 sh /tmp/install-linuxemu.sh
+rm /etc/resolv.conf
+echo 'nameserver 1.1.1.1' > /etc/resolv.conf
 ```
+
+`DNS_SERVER` at install time does the same, for example
+`DNS_SERVER=192.168.1.1 sh /tmp/install-linuxemu.sh`. To follow the phone
+again: `ln -sf /proc/linuxemu/resolv.conf /etc/resolv.conf`. An install
+from v0.2.2 or earlier that was upgraded without the installer still has
+a plain file; that same command switches it to the live one.
 
 The installer downloads the pinned runtime bundle and official Alpine 3.24.2
 armhf minirootfs, verifies their SHA-256 hashes, installs Bash as the base

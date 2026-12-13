@@ -184,6 +184,14 @@ Files served:
   `version`, `sys/kernel/pid_max`, `sys/kernel/random/uuid` and
   `sys/vm/overcommit_memory`. `/etc/mtab`, a link to `../proc/mounts`,
   reads `/proc/mounts`.
+- `/proc/linuxemu/resolv.conf` (Linuxemu's own, since v0.2.3): the
+  phone's current DNS servers, one `nameserver` line each from QNX
+  `confstr(_CS_RESOLVE)`, read afresh on every open; with none (no
+  network) the file is the line `# no resolvers reported by the phone`.
+  Read-only; its times are the current time, so resolvers that reload
+  on a change of `mtime` (Go, glibc) read it again. The installer links
+  `/etc/resolv.conf` to it; a plain `/etc/resolv.conf` written by the
+  user (or by `DNS_SERVER` at install) is used instead and never touched.
 - `/sys/devices/system/cpu`: `possible`, `present`, `online`,
   `cpuN/cpufreq/cpuinfo_max_freq` and
   `cpufreq/policyN/cpuinfo_max_freq`, one policy per CPU.

@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <sys/syspage.h>
 #include <unistd.h>
 
@@ -718,6 +719,11 @@ static void fill_stat(const char *guest_path, enum node_kind kind,
     out->st_atime = boot;
     out->st_mtime = boot;
     out->st_ctime = boot;
+    /* The live resolv.conf changes with the phone's network: its times are
+       now, so resolvers that reload on an mtime change (Go, glibc) read
+       it again. */
+    if (strcmp(guest_path, "/proc/linuxemu/resolv.conf") == 0)
+        out->st_atime = out->st_mtime = out->st_ctime = time(0);
     if (kind == NODE_FILE) {
         const struct procfs_file *file = file_row(guest_path);
         if (file != 0 && file->mode != 0)

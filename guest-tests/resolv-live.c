@@ -16,6 +16,8 @@
  *   5 /proc/linuxemu lists exactly resolv.conf (besides . and ..)
  *   6 a symlink in /tmp to it reads the same text
  *   7 /proc lists linuxemu
+ *   8 st_mtime is now (within 2 s) and moves on: resolvers that reload
+ *     on an mtime change (Go, glibc) see a network switch
  */
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -25,6 +27,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #define LIVE "/proc/linuxemu/resolv.conf"
@@ -109,6 +112,24 @@ int main(int argc, char **argv)
     if (lists("/proc", "linuxemu", &others) != 1) {
         errno = 0;
         fail(7, "/proc does not list linuxemu");
+    }
+    {
+        struct stat later;
+        struct timespec pause_time = { 1, 200000000L };
+        time_t now = time(0);
+        if (stat(LIVE, &st) != 0) fail(8, "stat");
+        if (st.st_mtime < now - 2 || st.st_mtime > now + 2) {
+            fprintf(stderr, "mtime %lld, now %lld\n",
+                (long long)st.st_mtime, (long long)now);
+            errno = 0;
+            fail(8, "st_mtime is not now");
+        }
+        nanosleep(&pause_time, 0);
+        if (stat(LIVE, &later) != 0) fail(8, "second stat");
+        if (later.st_mtime <= st.st_mtime) {
+            errno = 0;
+            fail(8, "st_mtime did not move on");
+        }
     }
     return 0;
 }

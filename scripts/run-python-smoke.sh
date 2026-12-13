@@ -38,6 +38,9 @@ cleanup()
     rm -rf "$staging"
     rm -f "$alpine_root$guest_test" "$alpine_root$guest_mp_test"
     if [ "$shm_made" -eq 1 ]; then rm -rf "$shm_dir"; fi
+    # The live resolver is a guest symlink to /proc/linuxemu: remove it
+    # first, so the saved file isn't copied through it on the host.
+    rm -f "$resolver"
     if [ "$resolver_existed" -eq 1 ]; then
         cp "$resolver_before" "$resolver"
     else
@@ -84,7 +87,9 @@ cp "$project_dir/guest-tests/python-runtime-smoke.py" \
     "$alpine_root$guest_test"
 cp "$project_dir/guest-tests/python-multiprocessing.py" \
     "$alpine_root$guest_mp_test"
-echo "nameserver ${DNS_SERVER:-192.168.0.1}" > "$resolver"
+# The guest resolves through the live resolv.conf, as an install does.
+rm -f "$resolver"
+ln -s /proc/linuxemu/resolv.conf "$resolver"
 
 installed=1
 (

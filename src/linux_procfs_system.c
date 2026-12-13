@@ -13,6 +13,7 @@
 #include "guest_cred.h"
 #include "guest_pid.h"
 #include "linux_netif.h"
+#include "linux_resolv.h"
 
 #include <devctl.h>
 #include <errno.h>
@@ -76,6 +77,33 @@ static int cpu_idle_ticks(unsigned cpu, uint64_t *ticks)
     *ticks = (uint64_t)time.tv_sec * 100u +
         (uint64_t)time.tv_nsec / 10000000u;
     return 0;
+}
+
+/* The live guest resolv.conf (linux_resolv.h): QNX's current resolvers,
+   read afresh on every open. */
+static int generate_resolv_conf(struct procfs_buffer *b)
+{
+    size_t qnx_size = confstr(_CS_RESOLVE, 0, 0);
+    char *qnx = 0, *text;
+    size_t text_size;
+    int length, result;
+
+    if (qnx_size != 0) {
+        qnx = malloc(qnx_size);
+        if (!qnx) return -ENOMEM;
+        if (confstr(_CS_RESOLVE, qnx, qnx_size) == 0) qnx[0] = 0;
+    }
+    text_size = linux_resolv_size(qnx);
+    text = malloc(text_size);
+    if (!text) {
+        free(qnx);
+        return -ENOMEM;
+    }
+    length = linux_resolv_format(qnx, text, text_size);
+    result = length < 0 ? -ENOMEM : procfs_printf(b, "%s", text);
+    free(text);
+    free(qnx);
+    return result;
 }
 
 /* Uptime, then the idle time summed over every CPU, both in hundredths,
@@ -1581,6 +1609,8 @@ const struct procfs_file procfs_files[] = {
     { "/proc/sys/kernel/random/uuid", generate_uuid, 0, PROCFS_FILE, 0, 0 },
     { "/proc/sys/vm/overcommit_memory", generate_overcommit, 0,
         PROCFS_FILE, 0, 0 },
+    { "/proc/linuxemu/resolv.conf", generate_resolv_conf, 0, PROCFS_FILE,
+        0, 0 },
     { "/proc/uptime", generate_uptime, 0, PROCFS_FILE, 0, 0 },
     { "/proc/version", generate_version, 0, PROCFS_FILE, 0, 0 },
     { "/proc/net", generate_link_net, 0, PROCFS_SYMLINK, 0, 0 },

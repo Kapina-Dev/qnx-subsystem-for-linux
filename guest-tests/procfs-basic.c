@@ -41,7 +41,8 @@
  *   30 getdents64 of /proc holds exactly the table of names (".", "..",
  *      cpuinfo, loadavg, meminfo, mounts, net, stat, sys, uptime, version) and,
  *      since Phase 5 part 2, self, thread-self and the caller's pid; since
- *      part 3 any other entry is another visible pid (a number)
+ *      part 3 any other entry is another visible pid (a number); since
+ *      the live resolv.conf (2026-12-13), linuxemu
  *   31 /proc/sys lists ".", "..", kernel and vm once
  *   32 openat(dirfd, "version") reads the version text; fstatat(dirfd,
  *      "uptime") is 0444
@@ -169,9 +170,9 @@ static int uptime_format(const char *text)
 
 /* Check 30 expects exactly this, in any order; the last is the pid. */
 static char pid_name[16];
-static const char *const proc_names[] = { ".", "..", "cpuinfo", "loadavg",
-    "meminfo", "mounts", "stat", "sys", "uptime", "version", "self",
-    "thread-self", "net", pid_name };
+static const char *const proc_names[] = { ".", "..", "cpuinfo", "linuxemu",
+    "loadavg", "meminfo", "mounts", "stat", "sys", "uptime", "version",
+    "self", "thread-self", "net", pid_name };
 static const char *const sys_names[] = { ".", "..", "kernel", "vm" };
 
 /* A name made of decimal digits only. */

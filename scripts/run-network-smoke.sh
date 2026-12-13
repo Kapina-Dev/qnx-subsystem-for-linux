@@ -129,6 +129,27 @@ status=$?
 echo "socket-domain exit=$status expected=0"
 if [ "$status" -ne 0 ]; then failures=$((failures + 1)); fi
 
+# The live resolv.conf: QNX's current resolvers, as the core renders them.
+echo "=== native: resolv-format-test ==="
+"$project_dir/build/resolv-format-test"
+status=$?
+echo "resolv-format-test exit=$status expected=0"
+if [ "$status" -ne 0 ]; then failures=$((failures + 1)); fi
+
+echo "=== network guest: resolv-live ==="
+resolv_expected=$(getconf _CS_RESOLVE 2>/dev/null |
+    sed -n 's/^nameserver_\(..*\)$/nameserver \1/p')
+if [ -z "$resolv_expected" ]; then
+    resolv_expected='# no resolvers reported by the phone'
+fi
+resolv_expected="$resolv_expected
+"
+LINUXEMU_ROOT="$alpine_root" "$linuxemu" \
+    "$project_dir/guest-tests/fixtures/resolv-live-armhf" "$resolv_expected"
+status=$?
+echo "resolv-live exit=$status expected=0"
+if [ "$status" -ne 0 ]; then failures=$((failures + 1)); fi
+
 echo "=== network guest: unix-rights-backlog ==="
 LINUXEMU_ROOT="$alpine_root" "$linuxemu" \
     "$project_dir/build/guest-tests/unix-rights-backlog"

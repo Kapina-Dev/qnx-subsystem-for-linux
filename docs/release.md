@@ -9,7 +9,7 @@
 
    ```sh
    LINUXEMU_BINARY=PATH sh scripts/prepare-release.sh \
-     https://github.com/Kapina-Dev/qnx-subsystem-for-linux/releases/download/v0.2.1
+     https://github.com/Kapina-Dev/qnx-subsystem-for-linux/releases/download/v0.2.2
    ```
 
 5. Test the rendered installer from an empty prefix on the device.

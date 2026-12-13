@@ -1029,7 +1029,7 @@ Add features in response to measured workloads:
 If cross-process futex behavior cannot be implemented correctly on QNX, return
 a documented Linux error instead of reporting false success.
 
-**Part 4 (re-scoped 2026-12-06, not started).** For Linux programs on
+**Part 4 (re-scoped 2026-12-06; done 2026-12-13, status below).** For Linux programs on
 BB10, without the Android-only zygote stress test:
 
 - process groups, sessions and controlling-terminal behaviour (shells, job

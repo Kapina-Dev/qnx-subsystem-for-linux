@@ -3788,3 +3788,103 @@ until they are reinstalled; deleting the two lines fixes it in place.
 - The installed rootfs's `/tmp` is mode 2775, not 1777 (the shared
   filesystem's setgid directory). Users other than root can still create
   files there.
+
+## 2026-12-13 — Phase 6 part 4: process lifetimes, waits, signals, sessions (Passport, devuser)
+
+Branch `phase6d-process-lifetimes`. Design and plan:
+`docs/superpowers/specs/2026-12-12-phase6d-process-lifetimes-design.md` and
+`docs/superpowers/plans/2026-12-12-phase6d-process-lifetimes.md`. The last
+part of Phase 6; it ships as v0.2.2.
+
+**What changed, by task.**
+
+- **`waitid` and the process-style `clone` forms** (3f86f49, 33c2044):
+  `waitid` with `P_ALL`, `P_PID`, `P_PGID`, `WEXITED`, `WSTOPPED`,
+  `WCONTINUED`, `WNOHANG`, `WNOWAIT`; `clone` without `CLONE_VM` with the
+  tid-store flags and `CLONE_SETTLS`; a NULL siginfo, the wait `EINTR`
+  rescan and the child stack fixed.
+- **`ITIMER_REAL` and the parent-death signal** (2a05377): both survive
+  `execve`; `PR_SET_PDEATHSIG` is delivered, by a watcher thread started
+  only by a process that sets one.
+- **Signal waits and restarts** (ad1e424): `pause`, `rt_sigpending`,
+  `rt_sigtimedwait` (and `_time64`), process queue included; a handler-less
+  signal no longer ends or lengthens a sleeping call, and stop and continue
+  keep it asleep (Linux's restart rules).
+- **Sessions, terminal and sockets** (84e00e2, d0ad7eb): `TIOCNOTTY`,
+  `SO_DOMAIN`, `SO_PROTOCOL`, `LINUXEMU_VERBOSE` across `execve`; the
+  session and controlling-terminal behaviour pinned by `session-ctty`.
+- **Docs** (61b942b): `docs/compatibility.md`, "Process lifetimes,
+  sessions and the terminal".
+
+**Fixtures** (guest-side, musl, static armhf; the exit code is the check
+number):
+
+| Fixture | Checks | Pins |
+|---|---|---|
+| `waitid-clone` | 11-25 (10 setup) | `waitid` siginfo for exit, kill, `WNOWAIT`, `WNOHANG`, `P_PGID`, stop and continue, `EINVAL` and `ECHILD` cases, rusage, NULL siginfo; `clone` tid stores, `clone(0)`, refused flags, a function on a new stack; `__WALL` and `__WCLONE` |
+| `exec-lifetimes` | 20-29 (10 setup) | `ITIMER_REAL` across `execve` (timing 1.0-2.0 s); the parent-death signal across `execve`, on SIGKILL and `_exit` of the parent, not inherited, not leaked, cleared by `setresuid`, not fired when armed after the parent died |
+| `signal-waits` | 30-42 (10 setup) | `pause`; `rt_sigpending` sets and sizes; `rt_sigtimedwait` timeouts, pending, signalfd's process queue, `EINTR`, `_time64`; `sigsuspend` under SIGTSTP; handler-less restarts of `nanosleep`, `read`, `poll`, `ppoll`; `SA_RESTART`; stop and continue during `ppoll` |
+| `session-ctty` | 50-59 | `setsid`, `TIOCSCTTY`, `tcsetpgrp`, hang-up SIGHUP to the leader only, the orphaned stopped group (check 55: nothing arrives, a QNX difference), `TIOCNOTTY` (leader, non-leader, non-terminal), `tcsetpgrp` to a reaped leader `ESRCH` |
+| `socket-domain` | 60-66 | `SO_DOMAIN` and `SO_PROTOCOL` for inet stream and datagram, Unix, `socketpair`, IPv6, netlink, accepted sockets, the forkserver path, short `optlen` |
+
+Host tests: `guest-cred-test`, and the new `guest-restart-test` (a restarted
+`clock_nanosleep`, `futex` or `poll` puts the guest's `r2` and `r3` back).
+Smokes extended: process, signal, terminal-time, network, and the main
+smoke (see the regression note).
+
+**Final whole-branch review (opus) and fix wave.** Verdict "with fixes": 0
+Critical, 0 Important, 6 Minor. Fixed in e730aef and 05c3455:
+
+- new `exec-lifetimes` check 28: `PR_SET_PDEATHSIG` then `exec`, parent
+  `kill -9`: the new image gets the signal (the restore path);
+- check 29 and `pdeath_set`: re-arming after the parent died while
+  disarmed no longer fires (`getppid()` is recorded on 0 to signal, as
+  Linux);
+- check 20 sleeps 1 s before arming `ITIMER_REAL` (confirms that QNX resets
+  the start time at `execve`);
+- a restarted `clock_nanosleep`, `futex` or `poll` puts back the guest's
+  `r2` and `r3` (Linux keeps `r1` to `r6`); host test `guest-restart-test`;
+- `rt_sigtimedwait` with a NULL set is `EFAULT`;
+- docs: `waitid` rusage wording, remaining spurious `EINTR`, and the host
+  `EINTR` without a signal spin as a known issue (not guarded).
+
+Targeted suites after the fixes: process, signal, terminal-time smoke, 0
+failures.
+
+**Regression note.** The first full-regression run stopped at
+`run-linuxemu-smoke`: the script still expected the `pdeathsig-delivery`
+unsupported diagnostics report, which part 4 removed on purpose (spec).
+Fixed in b5990df (the smoke check now asserts the report stays gone); the
+smoke then had 0 failures and the full regression was run again.
+
+Full regression: RESULT_PLACEHOLDER
+
+**Speed** (5 rounds, cores alternated, test rootfs via `--linuxemu-exec`,
+timed with `/proc/uptime`, medians, ms):
+
+| Test | Pre-part (`build/linuxemu-pre-phase6d`) | Part 4 | Change |
+|---|---|---|---|
+| 200 x fork + exec `/bin/true` | 12110 | 12020 | -0.7% |
+| 1000 x bare fork (`( : )`) | 4330 | 4350 | +0.5% |
+
+Both inside the 5% budget.
+
+**Term49 check** (user, 2026-12-13, installed v0.2.1 core). In a Term49
+window: `sh -c 'trap "echo HUP > /tmp/term49-hup" HUP; while :; do sleep 1;
+done' &`, then a foreground `sleep 1000`; the user closed the Term49 app.
+Result: no `/tmp/term49-hup` (the HUP trap never ran), and every guest
+process of that window (login bash, the trapped loop, `sleep 1000`) was
+gone. BB10 tears the app down and its processes are killed outright; no
+SIGHUP. Nothing lingers, but a program cannot save state on hang-up under
+Term49 (it can over SSH, where SIGHUP is delivered). This corrects the
+v0.2.0 and v0.2.1 notes, which said guests never get SIGHUP.
+
+**Pre-existing, not a Phase 6 part 4 regression.** `run-terminal-time-smoke`
+prints "pty-drive: the program did not finish" after `bash-job-control`:
+bash's `exit` is not seen as end of file on the pty master within 5 s, and
+`pty-drive` kills it. The suite still exits 0. The pre-part core
+(`build/linuxemu-pre-phase6d`) does the same. Known issue, follow-up.
+
+**Follow-up, not fixed.** QNX sends nothing to an orphaned stopped process
+group (Linux sends `SIGHUP` then `SIGCONT`); pinned by `session-ctty`
+check 55.

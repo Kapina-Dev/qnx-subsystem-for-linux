@@ -537,6 +537,7 @@ release after part 3.
 
 - `rt_sigpending` and `rt_sigtimedwait` still return `ENOSYS`; whoever
   adds them must include the process queue.
+  (Note 2026-12-13: implemented in Phase 6 part 4, process queue included.)
 - Stop-default signals (`SIGTSTP`, `SIGTTIN`, `SIGTTOU` at `SIG_DFL`) end
   masked waits with a bare `EINTR`; Linux keeps sleeping or restarts.
 - The collector's race-path wake-up pokes every thread with the signal
@@ -1037,7 +1038,8 @@ BB10, without the Android-only zygote stress test:
 - `ITIMER_REAL` and the parent-death signal kept across `execve` (Phase 2
   carry-overs);
 - remaining signal-restart cases; and
-- the small gaps found in parts 2 and 3: `pause(2)` (`ENOSYS`),
+- the small gaps found in parts 2 and 3: `pause(2)` (`ENOSYS`; note
+  2026-12-13: `pause` is implemented since Phase 6 part 4),
   `SO_PROTOCOL`/`SO_DOMAIN` (Python's default `forkserver`), and
   `LINUXEMU_VERBOSE` lost across a guest `execve`.
 
@@ -1158,7 +1160,8 @@ deaths the core doesn't see (`tgkill` to a sibling, a process-directed
 `ppoll`); a failed host `execve` leaves locks marked `FUTEX_OWNER_DIED`
 and the process's shared waiter slots released; the `vfork` child is a
 copy and a handler during the wait runs before the child execs (Linux
-runs it after). Found and not fixed: `pause(2)` is `ENOSYS`,
+runs it after). Found and not fixed: `pause(2)` is `ENOSYS`
+(note 2026-12-13: implemented in Phase 6 part 4),
 `SO_PROTOCOL`/`SO_DOMAIN` give `ENOPROTOOPT` (Python's default
 `forkserver`), `LINUXEMU_VERBOSE` does not cross a guest `execve`.
 
@@ -1167,7 +1170,7 @@ which was `ENOSYS` and blocked every bionic signal handler; the Android
 gate now installs a handler through bionic's `sigaction()` and runs a
 nested `system("/system/bin/sh -c 'exit 4'")` (FINDINGS, 2026-12-05).
 
-**Next:** part 4 (the rest of Phase 6's list).
+**Next:** part 4 (the rest of Phase 6's list; done 2026-12-13, below).
 
 ### Phase 6 part 3 status: done (2026-12-05)
 
@@ -1204,6 +1207,46 @@ the owner store"): owners are reported, never enforced; a file deleted
 outside Linuxemu leaves its entry until a guest creates a file on the
 reused inode; copying or moving the rootfs resets the store. The store
 survives a reboot (checked 2026-12-06).
+
+### Phase 6 part 4 status: done (2026-12-13)
+
+Process lifetimes, waits, signals, sessions and the controlling terminal,
+on branch `phase6d-process-lifetimes`. This closes Phase 6. Design and plan:
+`docs/superpowers/specs/2026-12-12-phase6d-process-lifetimes-design.md` and
+`docs/superpowers/plans/2026-12-12-phase6d-process-lifetimes.md`.
+
+**What landed.**
+
+- `waitid` and the process-style `clone` forms (`CLONE_PARENT_SETTID`,
+  `CLONE_CHILD_SETTID`, `CLONE_CHILD_CLEARTID`, `CLONE_SETTLS`, a new stack
+  with a function), with `waitid` NULL siginfo and the wait `EINTR` rescan
+  fixed.
+- `ITIMER_REAL` and `PR_SET_PDEATHSIG` survive `execve`; the parent-death
+  signal is delivered (a watcher thread, started only by a process that
+  sets one).
+- `pause`, `rt_sigpending` and `rt_sigtimedwait` (also `_time64`), process
+  queue included; Linux's restart rules for handler-less signals during
+  waits (the call goes on with the time left; stop and continue keep a
+  wait asleep).
+- `TIOCNOTTY`, `SO_DOMAIN` and `SO_PROTOCOL` (Python's default
+  `forkserver`), `LINUXEMU_VERBOSE` across a guest `execve`.
+- Sessions and the controlling terminal pinned by the `session-ctty`
+  fixture. Guests do get `SIGHUP` when an SSH session drops; closing a
+  Term49 window kills the processes without it.
+
+**Gate results** (`FINDINGS.md`, 2026-12-13 Phase 6 part 4): whole-branch
+review 0 Critical, 0 Important, 6 Minor, all fixed; speed against the
+pre-part core -0.7% on fork plus exec and +0.5% on bare fork (inside the
+5% budget); full regression result in FINDINGS.
+
+**Known gaps** (`docs/compatibility.md`, "Process lifetimes, sessions and
+the terminal"): exit signal 0 children are ordinary children; `epoll_wait`
+is not interrupted by stop and continue; no `clone3`, pidfds or
+namespaces.
+
+**Follow-up (not fixed).** QNX sends nothing to an orphaned stopped
+process group (Linux sends `SIGHUP` then `SIGCONT`); pinned by
+`session-ctty` check 55.
 
 ## Phase 7: filesystem and networking depth
 
@@ -1242,12 +1285,13 @@ Releases stayed in the 0.1 series until Node.js ran (v0.2.0). What shipped:
 | v0.1.9 | 2026-12-06 | Device-wide pids, shared futexes, `vfork`; guest root with real ids and file owners; installer DNS |
 | v0.2.0 | 2026-12-06 | Node.js: conditional TLS reads, `madvise`, TCP keepalive tuning |
 | v0.2.1 | 2026-12-09 | X11 clients on XSDL: `poll` reports only requested events, `/dev/tty` |
+| v0.2.2 | 2026-12-13 | Phase 6 part 4: `waitid`, `pause`, `rt_sigtimedwait`, parent-death signal and `ITIMER_REAL` across `exec`, `TIOCNOTTY` |
 
 Next:
 
 | Release | Capability |
 | --- | --- |
-| next | Phase 6 part 4, a live guest `resolv.conf` |
+| next | A live guest `resolv.conf` |
 | later | Phase 7 filesystem and networking depth |
 | v1.0 | The near-term workload matrix passing, a documented application matrix, a stable installer |
 
@@ -1350,7 +1394,7 @@ as root or make package compatibility depend on root access.
         |
 [done] Node.js start-up (conditional TLS reads)
         |
-Phase 6 part 4 (sessions, waitid, itimers)
+[done] Phase 6 part 4 (sessions, waitid, itimers, signal waits)
         |
 Phase 7 filesystem and networking depth
         |

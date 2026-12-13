@@ -1226,7 +1226,21 @@ mechanism is built in this part; roadmap):
   both). Measured: a stopped child in its own group, its parent exits,
   nothing arrives within 1 s. Check 55 pins "nothing"; if QNX ever signals
   it, the check fails and should then assert Linux's order.
-- Closing a Term49 window: pending user check (result recorded here).
+- **Closing a Term49 window** (user check, 2026-12-13, installed v0.2.1
+  core): in a Term49 window, `sh -c 'trap "echo HUP > /tmp/term49-hup" HUP;
+  while :; do sleep 1; done' &` plus a foreground `sleep 1000`, then the
+  Term49 app was closed. No `/tmp/term49-hup` appeared (the HUP trap never
+  ran), and every guest process of that window (the login bash, the
+  trapped loop, `sleep 1000`) was gone. BB10 tears the app down and its
+  processes are killed outright, with no `SIGHUP`. Nothing lingers, but
+  under Term49 a program cannot save state on hang-up; over SSH, where
+  `SIGHUP` is delivered, it can.
+- **Pre-existing, not part of this phase:** `run-terminal-time-smoke.sh`
+  prints "pty-drive: the program did not finish" after its
+  `bash-job-control` case: bash's `exit` is not seen as end of file on the
+  pty master within 5 s, so `pty-drive` kills it. The suite still exits 0,
+  and the pre-part core (`build/linuxemu-pre-phase6d`) does the same.
+  Known issue, follow-up.
 
 ## Deliberate limits
 

@@ -121,13 +121,18 @@ LINUXEMU_DIAGNOSTICS="$process_resource_report" "$timeout_command" 10 \
 status=$?
 echo "process-resource-syscalls exit=$status expected=0"
 if [ "$status" -ne 0 ]; then failures=$((failures + 1)); fi
-for detail in sched-realtime pdeathsig-delivery \
-        membarrier-cmd priority-no-effect; do
+for detail in sched-realtime membarrier-cmd priority-no-effect; do
     if ! grep -q "detail=$detail" "$process_resource_report" 2>/dev/null; then
         echo "process-resource-syscalls: diagnostics report lacks detail=$detail" >&2
         failures=$((failures + 1))
     fi
 done
+# The parent-death signal is delivered since Phase 6 part 4, so it is no
+# longer reported as unsupported.
+if grep -q "detail=pdeathsig-delivery" "$process_resource_report" 2>/dev/null; then
+    echo "process-resource-syscalls: diagnostics report still has detail=pdeathsig-delivery" >&2
+    failures=$((failures + 1))
+fi
 
 diag_fail()
 {

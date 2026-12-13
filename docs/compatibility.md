@@ -1109,7 +1109,8 @@ Verified on the Passport only (QNX 8.0.0, ordinary user). Fixtures:
 
 - `waitid` (280) with `P_ALL`, `P_PID`, `P_PGID` (0 is the caller's
   group), `WEXITED`, `WSTOPPED`, `WCONTINUED`, `WNOHANG` and `WNOWAIT`; the
-  `siginfo_t` and `rusage` are Linux's, with guest pids and uids.
+  `siginfo_t` is Linux's, with guest pids and uids, and the `rusage` is
+  as `wait4` gives it (all reaped children).
   `WNOWAIT` leaves the child waitable and keeps its guest pid. `P_PIDFD`
   and a call with none of the three event bits are `EINVAL`.
 - `clone` without `CLONE_VM` takes any mix of `CLONE_PARENT_SETTID`,
@@ -1152,6 +1153,9 @@ Verified on the Passport only (QNX 8.0.0, ordinary user). Fixtures:
 - QNX does not interrupt waits at a stop and continue: `epoll_wait` and
   `epoll_pwait` run to their timeout where Linux returns `EINTR` (other
   waits simply keep going, as on Linux).
+- A host `EINTR` with no signal behind it is retried (rewound) as a
+  handler-less restart, so a QNX server that returned `EINTR` spuriously
+  would make the call spin. Not seen; not guarded.
 - `rt_sigpending` accepts a set size up to 8 bytes (as Linux) and writes
   that many bytes; a larger size is `EINVAL`.
 - A `SIG_IGN` member of an `rt_sigtimedwait` set may be discarded by QNX at
@@ -1457,7 +1461,9 @@ Limits of the Phase 3 part 2 calls (timerfd and signalfd):
   `POLLIN` and the read then fails `EAGAIN`.
 - **Spurious wake-up.** The collector's race-path wake-up goes to every
   thread with the signal unblocked and has no `SA_RESTART`, so a spurious
-  `EINTR` is possible, rarely. (`rt_sigpending` and `rt_sigtimedwait` are
+  `EINTR` is possible, rarely, but only from calls outside the restart
+  list: a restartable or timed call woken with nothing to deliver now
+  restarts. (`rt_sigpending` and `rt_sigtimedwait` are
   implemented, and a stop-default signal no longer ends a masked wait:
   Phase 6 part 4.)
 

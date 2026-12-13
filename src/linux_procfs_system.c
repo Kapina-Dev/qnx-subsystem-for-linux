@@ -51,6 +51,19 @@ static uint64_t boot_nanoseconds(void)
     return first;
 }
 
+/* The boot instant in realtime nanoseconds: today's realtime less the time
+   since boot (as Linux derives btime).  The syspage's boot_time is whole
+   seconds and misses later clock adjustments, which drift it seconds away
+   from realtime less /proc/uptime. */
+static uint64_t boot_realtime_nanoseconds(uint64_t since_boot)
+{
+    uint64_t now = 0;
+
+    if (ClockTime(CLOCK_REALTIME, 0, &now) == -1)
+        return (uint64_t)SYSPAGE_ENTRY(qtime)->boot_time * 1000000000u;
+    return now > since_boot ? now - since_boot : 0;
+}
+
 /* CPU k's idle time in hundredths of a second: pid 1's thread k+1 is the
    idle thread of CPU k, whose CPU time ClockId reads without permission
    (FINDINGS 2026-11-24).  0 or -errno. */
@@ -217,7 +230,8 @@ static int generate_stat(struct procfs_buffer *b)
     return procfs_printf(b,
         "intr 0\nctxt 0\nbtime %llu\nprocesses 0\nprocs_running %u\n"
         "procs_blocked 0\nsoftirq 0 0 0 0 0 0 0 0 0 0 0\n",
-        (unsigned long long)SYSPAGE_ENTRY(qtime)->boot_time, running);
+        (unsigned long long)(boot_realtime_nanoseconds(boot_nanoseconds()) /
+            1000000000u), running);
 }
 
 /* The load averages are 0: QNX has none.  R/T are the running and all
@@ -1337,11 +1351,17 @@ unsigned long long procfs_ticks(uint64_t nanoseconds)
 }
 
 /* Ticks since boot of a QNX start time (realtime nanoseconds), 0 if it
-   is before the boot time. */
+   is before the boot time (boot_realtime_nanoseconds).  A start time past
+   now (the clock was set back since) is clamped to now. */
 unsigned long long procfs_boot_ticks(uint64_t start)
 {
-    uint64_t boot = (uint64_t)SYSPAGE_ENTRY(qtime)->boot_time * 1000000000u;
-    return start > boot ? procfs_ticks(start - boot) : 0;
+    uint64_t since_boot = boot_nanoseconds();
+    uint64_t boot = boot_realtime_nanoseconds(since_boot);
+
+    if (start <= boot) return 0;
+    start -= boot;
+    if (start > since_boot) start = since_boot;
+    return procfs_ticks(start);
 }
 
 /* Linux 5.15's 52 stat fields.  whole: the process's CPU and start time;
